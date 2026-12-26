@@ -32,11 +32,24 @@ func TestShapesGolden(t *testing.T) {
 	golden.Check(t, "shapes", toImage(c))
 }
 
+func TestOutlinesGolden(t *testing.T) {
+	c := newCanvas(96, 48)
+	c.Fill(Hex(0x121417))
+	c.Ring(4, 4, 44, 40, 6, 2, Hex(0xf1f3f5))
+	c.Ring(50.5, 8.5, 70.25, 30, 4, 1.5, Hex(0xff5c5c))
+	c.Line(52, 28, 69, 10, 1.5, Hex(0xff5c5c))
+	c.Line(76, 40, 92, 40, 3, Hex(0x2ed573))
+	c.Line(84, 10, 84, 10, 6, Hex(0x2ed573)) // a dot
+	golden.Check(t, "outlines", toImage(c))
+}
+
 // Shapes outside the canvas must not write anywhere, not even past the buffer.
 func TestClipping(t *testing.T) {
 	c := newCanvas(8, 8)
 	c.RoundRect(-50, -50, -10, -10, 4, Hex(0xffffff))
 	c.Circle(100, 100, 20, Hex(0xffffff))
+	c.Ring(20, 20, 60, 60, 4, 2, Hex(0xffffff))
+	c.Line(-9, -9, -30, 50, 3, Hex(0xffffff))
 	for i, v := range c.Pix {
 		if v != 0 {
 			t.Fatalf("byte %d was written", i)
