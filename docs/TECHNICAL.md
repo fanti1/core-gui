@@ -206,6 +206,8 @@ Windows 11, app in the tray, with 1.0.0 running at the same time for a fair comp
 | Waiting for CS2 | 0.09% of one core (≈55 ms of CPU per minute) | 0.10% | 12.8 MB | 12.2 MB |
 | CS2 open (verifying every 3 s) | less than 0.01% of one core (≈3 ms per minute) | less than 0.01% | 12.8 MB | 12.3 MB |
 
+Once the window has been opened, the memory is about 17 MB (16.4 MB in 1.0.0), also after closing it to the tray.
+
 - CPU is measured in exact CPU cycles (`QueryProcessCycleTime`); Windows' usual CPU-time counter has
   ~15 ms resolution and reports 0 for a process this quiet. The result varies by about a third between runs.
 - While CS2 is open, CoreGUI only re-checks the known process instead of scanning the process list, so
