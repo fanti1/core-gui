@@ -6,6 +6,7 @@ package main
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"coregui/internal/autostart"
 	"coregui/internal/cpu"
 	"coregui/internal/enforcer"
+	"golang.org/x/sys/unix"
 )
 
 // osAffinity asks the kernel in another way than the code under test.
@@ -68,5 +70,50 @@ func TestAutostartFile(t *testing.T) {
 	}
 	if err := s.SetAutostart(false); err != nil || s.Autostart() != autostart.Off {
 		t.Errorf("off: %v, %v", s.Autostart(), err)
+	}
+}
+
+// B8: only a held lock means "already running", and each user has their own.
+func TestSingleInstance(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	if !acquireSingleInstance() {
+		t.Fatal("first instance refused")
+	}
+	first := instanceLock
+	if acquireSingleInstance() {
+		t.Error("second instance accepted")
+	}
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir()) // another user
+	if !acquireSingleInstance() {
+		t.Error("another user must not be affected")
+	}
+	instanceLock.Close()
+	first.Close()
+
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "missing"))
+	if !acquireSingleInstance() || instanceLock != nil {
+		t.Error("a broken lock must not look like a running instance")
+	}
+	link := filepath.Join(t.TempDir(), "lock")
+	if err := os.Symlink("/etc/hostname", link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockFile(link); err == nil || errors.Is(err, unix.EWOULDBLOCK) {
+		t.Errorf("symbolic link followed: %v", err)
+	}
+}
+
+// B7: runs for real under "docker run --cpuset-cpus" or a systemd slice with AllowedCPUs.
+func TestRealCpuset(t *testing.T) {
+	pid, _ := startFakeCS2(t)
+	allowed := osAffinity(t, pid)
+	e := newTestEnforcer(t, cpu.CPU0, pid)
+	if allowed == e.Topology().All() || allowed.Count() < 2 || !allowed.Has(0) {
+		t.Skipf("needs a cpuset with CPU 0 and at least another one, has %v", allowed)
+	}
+	for range 3 {
+		if s := e.Step(); s.State != enforcer.Verified || s.Actual != allowed&^1 || osAffinity(t, pid) != s.Actual {
+			t.Fatalf("%+v, allowed %v", s, allowed)
+		}
 	}
 }

@@ -39,7 +39,10 @@ func main() {
 		return
 	}
 	a := app.New(system{}, configFile(), appVersion, refreshUI)
-	runUI(a, !slices.Contains(os.Args[1:], autostart.Minimized))
+	err := runUI(a, !slices.Contains(os.Args[1:], autostart.Minimized))
+	if err != nil {
+		os.Exit(1)
+	}
 }
 
 // startApp runs the app loop in the background until a.Close.

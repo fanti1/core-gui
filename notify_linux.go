@@ -13,6 +13,21 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
+// hasTray reports whether the desktop can show tray icons at all. If the session bus
+// cannot be asked, it answers yes, so nobody is alarmed without a reason.
+func hasTray() bool {
+	conn, err := dbus.SessionBus()
+	if err != nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var owned bool
+	err = conn.BusObject().CallWithContext(ctx, "org.freedesktop.DBus.NameHasOwner", 0,
+		"org.kde.StatusNotifierWatcher").Store(&owned)
+	return err != nil || owned
+}
+
 // notify shows a desktop notification through the session bus, and prints the text
 // for those who started the app from a terminal.
 func notify(text string) {

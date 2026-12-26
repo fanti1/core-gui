@@ -5,8 +5,8 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -178,16 +178,44 @@ func (system) Topology() (cpu.Topology, error) {
 	return cpu.ReadSysfs(os.DirFS("/sys/devices/system/cpu"))
 }
 
-// acquireSingleInstance binds an abstract unix socket; the kernel releases it on exit.
-var instanceLock net.Listener
+// instanceLock is held until the process ends; the kernel releases it even in a crash.
+var instanceLock *os.File
 
+// acquireSingleInstance locks a file in the user's own runtime folder, so users of the
+// same machine do not affect each other. Only a lock held by somebody means that the
+// app is running: any other failure is reported and the app starts without a lock.
 func acquireSingleInstance() bool {
-	l, err := net.Listen("unix", "@coregui")
-	if err != nil {
+	f, err := lockFile(lockPath())
+	if errors.Is(err, unix.EWOULDBLOCK) {
 		return false
 	}
-	instanceLock = l
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "CoreGUI: cannot check for another instance:", err)
+	}
+	instanceLock = f
 	return true
+}
+
+func lockPath() string {
+	dir := os.Getenv("XDG_RUNTIME_DIR")
+	if dir == "" {
+		dir = filepath.Dir(configFile())
+		_ = os.MkdirAll(dir, 0o755)
+	}
+	return filepath.Join(dir, strings.ToLower(appID)+".lock")
+}
+
+func lockFile(path string) (*os.File, error) {
+	// The sticky bit tells the system's cleanup to keep the file (XDG Base Directory).
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW, 0o600|os.ModeSticky)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // Autostart: XDG autostart entry (~/.config/autostart).
@@ -196,7 +224,7 @@ func desktopFile() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "autostart", "coregui.desktop"), nil
+	return filepath.Join(dir, "autostart", strings.ToLower(appID)+".desktop"), nil
 }
 
 func (system) Autostart() autostart.State {

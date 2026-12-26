@@ -21,11 +21,6 @@ var forbidden = regexp.MustCompile(`(?i)ReadProcessMemory|WriteProcessMemory|Vir
 	`VM_READ|VM_WRITE|VM_OPERATION|PROCESS_ALL_ACCESS|PROCESS_CREATE_THREAD|PROCESS_DUP_HANDLE|SYNCHRONIZE|` +
 	`ptrace|process_vm_|/mem\b|/dev/kmem|winhttp|wininet|ws2_32|^"net/http"$|^"net"$`)
 
-// allowed lists exact exceptions, "file: token".
-var allowed = map[string]bool{
-	`platform_linux.go: "net"`: true, // abstract unix socket used as the single-instance lock
-}
-
 // TestForbiddenAPIs checks identifiers and strings of every non-test file; comments
 // may name these APIs to say they are not used.
 func TestForbiddenAPIs(t *testing.T) {
@@ -48,7 +43,7 @@ func TestForbiddenAPIs(t *testing.T) {
 			case *ast.BasicLit:
 				s = n.Value
 			}
-			if s != "" && forbidden.MatchString(s) && !allowed[filepath.ToSlash(path)+": "+s] {
+			if s != "" && forbidden.MatchString(s) {
 				t.Errorf("%s: forbidden API %s", fset.Position(n.Pos()), s)
 			}
 			return true

@@ -44,8 +44,11 @@ type tray struct {
 	langItems          []*systray.MenuItem // one per language
 }
 
+// trayGrace is how long the desktop has to start its tray.
+const trayGrace = 10 * time.Second
+
 // runUI runs the tray until the user exits. Linux has no window, so show is ignored.
-func runUI(a *app.App, show bool) {
+func runUI(a *app.App, show bool) error {
 	startApp(a)
 	go func() { // logout and Ctrl+C: leave in order
 		c := make(chan os.Signal, 1)
@@ -53,8 +56,14 @@ func runUI(a *app.App, show bool) {
 		<-c
 		systray.Quit()
 	}()
+	go func() { // at login the panel may start after the app, so give it time
+		if time.Sleep(trayGrace); !hasTray() {
+			notify(a.State().Lang.T("no_tray"))
+		}
+	}()
 	systray.Run(func() { newTray(a) }, nil)
 	a.Close(2 * time.Second)
+	return nil
 }
 
 // refreshUI redraws the tray from the current state. Safe from any goroutine.
