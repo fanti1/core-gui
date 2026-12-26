@@ -52,11 +52,21 @@ moves the game off Core 0 (or Cores 0 and 1) and lets it use all the other cores
 ## How to use
 
 1. **[Download `coregui.exe`](https://github.com/fanti1/core-gui/releases/latest/download/coregui.exe)** and open it. No installation needed.
-2. Pick **Core 0** or **Core 0 and 1**. If you are not sure, keep **Core 0**.
+2. Pick what to remove. If you are not sure, keep **Core 0**.
 3. Play. You can close the window: CoreGUI keeps working from the tray, next to the clock.
 
-The little squares show your processor's cores: **green** = used by CS2, **red** = removed. The dot at the
-top turns **green** when CS2 is open and the change is confirmed.
+| Option | What CS2 stops using |
+|---|---|
+| **CPU 0** | Only the first *thread*, half of Core 0. This is what version 1.0.0 called "Core 0". |
+| **Core 0** | The whole first *physical* core. On most processors that is two threads: CPU 0 and CPU 1. |
+| **Core 0 and 1** | The first two physical cores. |
+
+The little squares are your processor's threads, and those of the same core are close together. **Filled** = used
+by CS2, **crossed out in red** = removed. The dot at the top turns **green** when CS2 is open and the change is
+confirmed.
+
+**Pause** leaves CS2 alone until you resume. Pausing or exiting CoreGUI gives the game back the cores it had
+before. If CoreGUI is closed by force, CS2 stays without those cores until you close the game.
 
 Turn on **Start with system** so it starts by itself (hidden in the tray) every time you turn on your PC.
 
@@ -82,8 +92,19 @@ It depends on your PC. Many players use this tweak, but results vary: test it yo
 works for you.
 
 **How do I uninstall it?**
-Turn off *Start with system*, right-click the tray icon and choose **Exit**, then delete `coregui.exe`.
-That's it.
+1. Turn off *Start with system*.
+2. Right-click the tray icon and choose **Exit**.
+3. Delete `coregui.exe`.
+4. Delete the settings folder: press **Win + R**, type `%APPDATA%`, press Enter and delete the `coregui` folder.
+
+On Linux, step 4 is deleting `~/.config/coregui` and, if you saved a diagnostic, `~/.cache/coregui`.
+
+**It says that another program undoes the change. Why?**
+Something else, usually Process Lasso, has its own rule for CS2. Turn that rule off, or exit one of the two programs.
+
+**Something is wrong. How do I report it?**
+Open **About → Copy diagnostics** and paste it in a [new issue](https://github.com/fanti1/core-gui/issues/new/choose).
+It has no personal data, and you can read it before sending.
 
 **Does it work on Linux?**
 Yes. Download `coregui-linux-amd64` from the [releases page](https://github.com/fanti1/core-gui/releases/latest).

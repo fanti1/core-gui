@@ -53,11 +53,21 @@ saca el juego del Core 0 (o de los Cores 0 y 1) y le deja usar todos los demás 
 ## Cómo usarlo
 
 1. **[Descarga `coregui.exe`](https://github.com/fanti1/core-gui/releases/latest/download/coregui.exe)** y ábrelo. No hace falta instalar nada.
-2. Elige **Core 0** o **Core 0 y 1**. Si no estás seguro, deja **Core 0**.
+2. Elige qué quitar. Si no estás seguro, deja **Core 0**.
 3. Juega. Puedes cerrar la ventana: CoreGUI sigue funcionando en la bandeja, junto al reloj.
 
-Los cuadritos muestran los núcleos de tu procesador: **verde** = usado por CS2, **rojo** = quitado.
-El punto de arriba se pone **verde** cuando CS2 está abierto y el cambio se ha confirmado.
+| Opción | Lo que CS2 deja de usar |
+|---|---|
+| **CPU 0** | Solo el primer *hilo*, la mitad del Core 0. Es lo que la versión 1.0.0 llamaba "Core 0". |
+| **Core 0** | El primer núcleo *físico* completo. En la mayoría de los procesadores son dos hilos: CPU 0 y CPU 1. |
+| **Core 0 y 1** | Los dos primeros núcleos físicos. |
+
+Los cuadritos son los hilos de tu procesador, y los del mismo núcleo están juntos. **Relleno** = usado por CS2,
+**tachado en rojo** = quitado. El punto de arriba se pone **verde** cuando CS2 está abierto y el cambio se ha
+confirmado.
+
+**Pausar** deja CS2 tranquilo hasta que lo reanudes. Al pausar o salir de CoreGUI, el juego recupera los núcleos que
+tenía antes. Si CoreGUI se cierra a la fuerza, CS2 sigue sin esos núcleos hasta que cierres el juego.
 
 Activa **Iniciar con el sistema** para que se abra solo (oculto en la bandeja) cada vez que enciendas el PC.
 
@@ -82,8 +92,19 @@ Depende de tu PC. Muchos jugadores usan este ajuste, pero los resultados varían
 que mejor te funcione.
 
 **¿Cómo lo desinstalo?**
-Desactiva *Iniciar con el sistema*, haz clic derecho en el icono de la bandeja, elige **Salir** y borra
-`coregui.exe`. Eso es todo.
+1. Desactiva *Iniciar con el sistema*.
+2. Haz clic derecho en el icono de la bandeja y elige **Salir**.
+3. Borra `coregui.exe`.
+4. Borra la carpeta de ajustes: pulsa **Win + R**, escribe `%APPDATA%`, pulsa Intro y borra la carpeta `coregui`.
+
+En Linux, el paso 4 es borrar `~/.config/coregui` y, si guardaste un diagnóstico, `~/.cache/coregui`.
+
+**Dice que otro programa deshace el cambio. ¿Por qué?**
+Otro programa, normalmente Process Lasso, tiene su propia regla para CS2. Desactiva esa regla o cierra uno de los dos.
+
+**Algo va mal. ¿Cómo lo aviso?**
+Abre **Acerca de → Copiar diagnóstico** y pégalo en una [nueva issue](https://github.com/fanti1/core-gui/issues/new/choose).
+No tiene datos personales y puedes leerlo antes de enviarlo.
 
 **¿Funciona en Linux?**
 Sí. Descarga `coregui-linux-amd64` desde la [página de versiones](https://github.com/fanti1/core-gui/releases/latest).
