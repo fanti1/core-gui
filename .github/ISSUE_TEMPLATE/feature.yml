@@ -1,0 +1,17 @@
+name: Suggestion
+description: An idea to improve CoreGUI
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would it solve?
+      description: >-
+        Out of scope: anything that touches the game itself, network access, telemetry,
+        administrator rights and other games.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How should it work?

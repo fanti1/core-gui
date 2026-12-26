@@ -1,0 +1,34 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Any language is fine.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can it be reproduced?
+      placeholder: |
+        1. Open CoreGUI
+        2. ...
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: >-
+        In CoreGUI: **About → Copy diagnostics**, then paste here (on Linux: tray menu →
+        **Save diagnostics**). It has the version, the system, the CPUs and the last error.
+        It has no user name, file path or list of programs, and you can read it before sending.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?
+      description: For example, other programs that change CPU affinity, such as Process Lasso.
