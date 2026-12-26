@@ -7,6 +7,7 @@ import (
 	"os/user"
 	"slices"
 	"testing"
+	"unsafe"
 
 	"coregui/internal/autostart"
 	"coregui/internal/cpu"
@@ -83,8 +84,44 @@ func TestAutostartRegistry(t *testing.T) {
 	}
 }
 
+// dropDebugPrivilege turns SeDebugPrivilege off in this test process: with it, as on the
+// GitHub runners, Windows ignores the access list of other processes.
+func dropDebugPrivilege(t *testing.T) {
+	t.Helper()
+	var token windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, &token); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { token.Close() })
+	name, err := windows.UTF16PtrFromString("SeDebugPrivilege")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var luid windows.LUID
+	if err := windows.LookupPrivilegeValue(nil, name, &luid); err != nil {
+		t.Fatal(err)
+	}
+	// No attributes means disabled. A token without the privilege is not an error.
+	off := windows.Tokenprivileges{PrivilegeCount: 1}
+	off.Privileges[0].Luid = luid
+	var old windows.Tokenprivileges
+	var n uint32
+	if err := windows.AdjustTokenPrivileges(token, false, &off, uint32(unsafe.Sizeof(old)), &old, &n); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if old.PrivilegeCount == 0 {
+			return
+		}
+		if err := windows.AdjustTokenPrivileges(token, false, &old, 0, nil, nil); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
 // B3: a CS2 that Windows does not let us change, like one started as administrator.
 func TestRealAccessDenied(t *testing.T) {
+	dropDebugPrivilege(t)
 	pid, _ := startFakeCS2(t)
 	me, err := user.Current()
 	if err != nil {
