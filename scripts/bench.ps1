@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 fanti1
+
 # Measures CoreGUI's CPU and memory use on Windows.
 #
 #   1. Idle:   app in the tray, CS2 not running.
@@ -8,16 +11,22 @@
 # CPU-time counter has ~15 ms resolution and reports 0 for a process this quiet.
 #
 # Usage (from the repository root, after building dist\coregui.exe):
-#   pwsh scripts\bench.ps1 [-Seconds 60]
+#   pwsh scripts\bench.ps1 [-Seconds 60] [-Exe other.exe]
 #
-# Refuses to run while the real CS2 is open. Only stops processes it started.
+# It uses its own settings folder, so yours do not change. It refuses to run while the
+# real CS2 is open and only stops the processes it started. To compare two builds while
+# CoreGUI is in use, build them with another file name and identity:
+#   go build -trimpath -ldflags "-H windowsgui -s -w -X main.appID=CoreGUIBench" -o dist\bench.exe .
+# and give both the same choice, e.g. -Settings "mode=core0": two programs that want
+# different affinities undo each other and the numbers mean nothing.
 
-param([int]$Seconds = 60)
+param([int]$Seconds = 60, [string]$Exe = (Join-Path $PSScriptRoot '..\dist\coregui.exe'),
+    [string]$Settings = '')
 $ErrorActionPreference = 'Stop'
 
-$exe = Join-Path $PSScriptRoot '..\dist\coregui.exe' | Resolve-Path
+$Exe = (Resolve-Path $Exe).Path
 if (Get-Process cs2 -ErrorAction SilentlyContinue) { throw 'CS2 is running. Close it before benchmarking.' }
-if (Get-Process coregui -ErrorAction SilentlyContinue) { throw 'CoreGUI is already running. Exit it first.' }
+if (Get-Process ([IO.Path]::GetFileNameWithoutExtension($Exe)) -ErrorAction SilentlyContinue) { throw 'CoreGUI is already running. Exit it first.' }
 
 Add-Type @'
 using System; using System.Runtime.InteropServices;
@@ -63,9 +72,14 @@ function Measure-Phase([System.Diagnostics.Process]$p, [string]$name) {
     }
 }
 
-$app = $null; $fake = $null
+New-Item -ItemType Directory "$tmp\coregui" | Out-Null
+Set-Content "$tmp\coregui\config" $Settings
+
+$app = $null; $fake = $null; $appData = $env:APPDATA
 try {
-    $app = Start-Process $exe -ArgumentList '--minimized' -PassThru
+    $env:APPDATA = $tmp
+    $app = Start-Process $Exe -ArgumentList '--minimized' -PassThru
+    $env:APPDATA = $appData
     Start-Sleep -Seconds 3   # let it settle
     $results = @(Measure-Phase $app 'Idle (no CS2)')
 
@@ -76,9 +90,10 @@ try {
     $results | Format-Table -AutoSize | Out-String -Width 220
     'CPU: {0} ({1} logical) | fake cs2 affinity after test: 0x{2:X}' -f `
         (Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim(), $cpus, [int64]$fake.ProcessorAffinity
-    'Executable: {0:N2} MB' -f ((Get-Item $exe).Length / 1MB)
+    'Executable: {0:N2} MB' -f ((Get-Item $Exe).Length / 1MB)
 }
 finally {
+    $env:APPDATA = $appData
     if ($fake -and -not $fake.HasExited) { Stop-Process -Id $fake.Id -Force }
     if ($app -and -not $app.HasExited) { Stop-Process -Id $app.Id -Force }
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
