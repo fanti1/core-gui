@@ -53,6 +53,8 @@ var All = []Language{
 		"resume":             "Resume",
 		"conflict":           "Another program changes CS2 back",
 		"conflict_text":      "Maybe Process Lasso. Turn off its rule for CS2. Until then, CoreGUI tries less often.",
+		"start_failed":       "CoreGUI could not open: %s",
+		"no_tray":            "This desktop has no system tray (StatusNotifier), so the icon cannot be shown. On GNOME, install the AppIndicator extension. CoreGUI keeps working.",
 	}},
 	{"pt", "Português", map[string]string{
 		"tagline":            "Tira o Core 0 do CS2, automaticamente.",
@@ -102,6 +104,8 @@ var All = []Language{
 		"resume":             "Retomar",
 		"conflict":           "Outro programa desfaz a mudança",
 		"conflict_text":      "Talvez o Process Lasso. Desligue a regra dele para o CS2. Até lá, o CoreGUI tenta menos vezes.",
+		"start_failed":       "Não foi possível abrir o CoreGUI: %s",
+		"no_tray":            "Este ambiente não tem bandeja do sistema (StatusNotifier), então o ícone não aparece. No GNOME, instale a extensão AppIndicator. O CoreGUI continua funcionando.",
 	}},
 	{"es", "Español", map[string]string{
 		"tagline":            "Mantiene CS2 fuera del Core 0, automáticamente.",
@@ -151,6 +155,8 @@ var All = []Language{
 		"resume":             "Reanudar",
 		"conflict":           "Otro programa deshace el cambio",
 		"conflict_text":      "Quizá Process Lasso. Desactiva su regla para CS2. Mientras tanto, CoreGUI lo intenta menos.",
+		"start_failed":       "No se pudo abrir CoreGUI: %s",
+		"no_tray":            "Este escritorio no tiene bandeja del sistema (StatusNotifier) y el icono no se puede mostrar. En GNOME, instala la extensión AppIndicator. CoreGUI sigue funcionando.",
 	}},
 	{"ru", "Русский", map[string]string{
 		"tagline":            "Автоматически убирает Core 0 у CS2.",
@@ -200,6 +206,8 @@ var All = []Language{
 		"resume":             "Возобновить",
 		"conflict":           "Другая программа отменяет изменение",
 		"conflict_text":      "Возможно, Process Lasso. Отключите в нём правило для CS2. Пока CoreGUI пробует реже.",
+		"start_failed":       "Не удалось открыть CoreGUI: %s",
+		"no_tray":            "В этой среде нет системного трея (StatusNotifier), поэтому значок не виден. В GNOME установите расширение AppIndicator. CoreGUI продолжает работать.",
 	}},
 	{"uk", "Українська", map[string]string{
 		"tagline":            "Автоматично прибирає Core 0 у CS2.",
@@ -249,6 +257,8 @@ var All = []Language{
 		"resume":             "Продовжити",
 		"conflict":           "Інша програма скасовує зміну",
 		"conflict_text":      "Можливо, Process Lasso. Вимкніть у ньому правило для CS2. Поки що CoreGUI пробує рідше.",
+		"start_failed":       "Не вдалося відкрити CoreGUI: %s",
+		"no_tray":            "У цьому середовищі немає системного трею (StatusNotifier), тому значок не видно. У GNOME встановіть розширення AppIndicator. CoreGUI продовжує працювати.",
 	}},
 	{"de", "Deutsch", map[string]string{
 		"tagline":            "Hält CS2 automatisch von Core 0 fern.",
@@ -298,6 +308,8 @@ var All = []Language{
 		"resume":             "Fortsetzen",
 		"conflict":           "Ein anderes Programm macht es rückgängig",
 		"conflict_text":      "Vielleicht Process Lasso. Schalte dort die Regel für CS2 aus. CoreGUI versucht es seltener.",
+		"start_failed":       "CoreGUI konnte nicht geöffnet werden: %s",
+		"no_tray":            "Diese Oberfläche hat keinen Infobereich (StatusNotifier), daher fehlt das Symbol. Installiere unter GNOME die Erweiterung AppIndicator. CoreGUI läuft weiter.",
 	}},
 	{"fr", "Français", map[string]string{
 		"tagline":            "Éloigne CS2 du Core 0, automatiquement.",
@@ -347,6 +359,8 @@ var All = []Language{
 		"resume":             "Reprendre",
 		"conflict":           "Un autre programme annule le réglage",
 		"conflict_text":      "Peut-être Process Lasso. Désactivez sa règle pour CS2. CoreGUI réessaie moins souvent.",
+		"start_failed":       "Impossible d'ouvrir CoreGUI : %s",
+		"no_tray":            "Ce bureau n'a pas de zone de notification (StatusNotifier), l'icône ne peut donc pas s'afficher. Sous GNOME, installez l'extension AppIndicator. CoreGUI continue de fonctionner.",
 	}},
 	{"pl", "Polski", map[string]string{
 		"tagline":            "Automatycznie odsuwa CS2 od Core 0.",
@@ -396,6 +410,8 @@ var All = []Language{
 		"resume":             "Wznów",
 		"conflict":           "Inny program cofa zmianę",
 		"conflict_text":      "Może Process Lasso. Wyłącz w nim regułę dla CS2. Do tego czasu CoreGUI próbuje rzadziej.",
+		"start_failed":       "Nie udało się otworzyć CoreGUI: %s",
+		"no_tray":            "To środowisko nie ma zasobnika (StatusNotifier), więc ikona nie jest widoczna. W GNOME zainstaluj rozszerzenie AppIndicator. CoreGUI działa dalej.",
 	}},
 	{"tr", "Türkçe", map[string]string{
 		"tagline":            "CS2'yi otomatik olarak Core 0'dan uzak tutar.",
@@ -445,6 +461,8 @@ var All = []Language{
 		"resume":             "Sürdür",
 		"conflict":           "Başka bir program değişikliği geri alıyor",
 		"conflict_text":      "Belki Process Lasso. CS2 kuralını kapatın. O zamana dek CoreGUI daha seyrek dener.",
+		"start_failed":       "CoreGUI açılamadı: %s",
+		"no_tray":            "Bu masaüstünde sistem tepsisi (StatusNotifier) yok, bu yüzden simge gösterilemiyor. GNOME'da AppIndicator eklentisini kurun. CoreGUI çalışmaya devam eder.",
 	}},
 	{"zh", "简体中文", map[string]string{
 		"tagline":            "自动让 CS2 避开 Core 0。",
@@ -494,5 +512,7 @@ var All = []Language{
 		"resume":             "继续",
 		"conflict":           "另一个程序撤销了更改",
 		"conflict_text":      "可能是 Process Lasso。请关闭其针对 CS2 的规则。在此之前 CoreGUI 会降低重试频率。",
+		"start_failed":       "无法打开 CoreGUI：%s",
+		"no_tray":            "此桌面没有系统托盘（StatusNotifier），无法显示图标。在 GNOME 上请安装 AppIndicator 扩展。CoreGUI 会继续工作。",
 	}},
 }

@@ -168,11 +168,12 @@ func (system) Topology() (cpu.Topology, error) {
 	return cpu.NewTopology(all, cores), nil
 }
 
-// acquireSingleInstance holds a named mutex for the lifetime of the app.
+// acquireSingleInstance holds a named mutex for the lifetime of the app. Access denied
+// means that it exists too, created by an instance running as administrator.
 func acquireSingleInstance() bool {
 	name, _ := windows.UTF16PtrFromString(`Local\` + appID)
 	_, err := windows.CreateMutex(nil, false, name)
-	return err != windows.ERROR_ALREADY_EXISTS
+	return !errors.Is(err, windows.ERROR_ALREADY_EXISTS) && !errors.Is(err, windows.ERROR_ACCESS_DENIED)
 }
 
 // Autostart: HKCU\...\Run value (per user, no admin needed). Task Manager keeps its

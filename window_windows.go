@@ -12,7 +12,7 @@ package main
 
 import (
 	"runtime"
-	"sync"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -49,6 +49,16 @@ var (
 	pLoadImageW               = user32.NewProc("LoadImageW")
 	pLoadCursorW              = user32.NewProc("LoadCursorW")
 	pSetCursor                = user32.NewProc("SetCursor")
+	pGetDpiForWindow          = user32.NewProc("GetDpiForWindow")
+	pGetSystemMetricsForDpi   = user32.NewProc("GetSystemMetricsForDpi")
+	pSystemParametersInfoW    = user32.NewProc("SystemParametersInfoW")
+	pIsWindowVisible          = user32.NewProc("IsWindowVisible")
+	pDestroyWindow            = user32.NewProc("DestroyWindow")
+	pMonitorFromWindow        = user32.NewProc("MonitorFromWindow")
+	pGetMonitorInfoW          = user32.NewProc("GetMonitorInfoW")
+	pIsIconic                 = user32.NewProc("IsIconic")
+	pDestroyIcon              = user32.NewProc("DestroyIcon")
+	pDeleteDC                 = gdi32.NewProc("DeleteDC")
 	pGetDpiForSystem          = user32.NewProc("GetDpiForSystem")
 	pFindWindowW              = user32.NewProc("FindWindowW")
 	pInvalidateRect           = user32.NewProc("InvalidateRect")
@@ -82,16 +92,19 @@ const (
 
 	windowStyle = 0x00C00000 | 0x00080000 | 0x00020000 // WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 
-	wmPaint       = 0x000F
-	wmClose       = 0x0010
-	wmEraseBkgnd  = 0x0014
-	wmSetCursor   = 0x0020
-	wmSetIcon     = 0x0080
-	wmMouseMove   = 0x0200
-	wmLButtonDown = 0x0201
-	wmMouseLeave  = 0x02A3
-	wmShow        = 0x8000 + 1 // WM_APP + 1
-	wmRefresh     = 0x8000 + 2
+	wmPaint         = 0x000F
+	wmClose         = 0x0010
+	wmEraseBkgnd    = 0x0014
+	wmSetCursor     = 0x0020
+	wmSetIcon       = 0x0080
+	wmMouseMove     = 0x0200
+	wmLButtonDown   = 0x0201
+	wmMouseLeave    = 0x02A3
+	wmDisplayChange = 0x007E
+	wmDpiChanged    = 0x02E0
+	wmTimer         = 0x0113
+	wmShow          = 0x8000 + 1 // WM_APP + 1
+	wmRefresh       = 0x8000 + 2
 
 	dtCenter   = 0x1
 	dtRight    = 0x2
@@ -169,25 +182,15 @@ func call(p *windows.LazyProc, args ...uintptr) uintptr {
 	return r
 }
 
-// UTF-16 strings handed to Win32 are cached forever, so the GC can never free a
-// buffer Windows is still reading. The set is small: UI texts × languages.
-var (
-	strMu    sync.Mutex
-	strCache = map[string]*uint16{}
-)
-
-func wstr(s string) *uint16 {
-	strMu.Lock()
-	defer strMu.Unlock()
-	p, ok := strCache[s]
-	if !ok {
-		p, _ = windows.UTF16PtrFromString(s)
-		strCache[s] = p
+// str converts a text for a call argument: uintptr(str("text")). call keeps it alive
+// until Windows is done with it.
+func str(s string) unsafe.Pointer {
+	p, err := windows.UTF16PtrFromString(strings.ReplaceAll(s, "\x00", ""))
+	if err != nil {
+		p = new(uint16)
 	}
-	return p
+	return unsafe.Pointer(p)
 }
-
-func utf16(s string) uintptr { return uintptr(unsafe.Pointer(wstr(s))) }
 
 func colorRef(c canvas.Color) uintptr { return uintptr(c.R) | uintptr(c.G)<<8 | uintptr(c.B)<<16 }
 
@@ -195,25 +198,35 @@ func colorRef(c canvas.Color) uintptr { return uintptr(c.R) | uintptr(c.G)<<8 | 
 
 // runUI creates the window and the tray icon and runs the message loop on this
 // thread until the user exits. show=false starts in the tray (used by autostart).
-func runUI(a *app.App, show bool) {
+func runUI(a *app.App, show bool) error {
 	runtime.LockOSThread()
 	enableDarkMenus()
 	w := &settingsWindow{app: a}
 	w.tray = trayIcon{app: a, win: w}
-	w.create()
+	if err := w.create(); err != nil {
+		messageBox(a.State().Lang.Tf("start_failed", err), 0x10 /*MB_ICONERROR*/)
+		return err
+	}
 	w.tray.init()
 	w.tray.add()
 	startApp(a)
+	defer a.Close(2 * time.Second)
+	defer w.tray.remove()
 	if show {
 		w.show()
 	}
-	var m winMsg
-	for call(pGetMessageW, uintptr(unsafe.Pointer(&m)), 0, 0, 0) != 0 {
+	for {
+		var m winMsg
+		r, _, err := pGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		switch int32(r) {
+		case 0: // WM_QUIT
+			return nil
+		case -1:
+			return err
+		}
 		call(pTranslateMessage, uintptr(unsafe.Pointer(&m)))
 		call(pDispatchMessageW, uintptr(unsafe.Pointer(&m)))
 	}
-	a.Close(2 * time.Second)
-	w.tray.remove()
 }
 
 // quit ends the message loop (UI thread only).
@@ -228,17 +241,18 @@ func refreshUI() {
 
 // showExistingInstance asks an already running instance to show its window.
 func showExistingInstance() {
-	if h := call(pFindWindowW, utf16(appID+"Window"), 0); h != 0 {
+	if h := call(pFindWindowW, uintptr(str(appID+"Window")), 0); h != 0 {
 		call(pAllowSetForegroundWindow, 0xFFFFFFFF) // ASFW_ANY
-		call(pPostMessageW, h, wmShow, 0, 0)
-		return
+		if call(pPostMessageW, h, wmShow, 0, 0) != 0 {
+			return
+		} // else that instance runs as administrator
 	}
 	messageBox(savedLanguage().T("already_running"), 0x40 /*MB_ICONINFORMATION*/)
 }
 
 // messageBox is for the few messages that have no window to appear in.
 func messageBox(text string, flags uintptr) {
-	call(pMessageBoxW, 0, utf16(text), utf16(ui.AppName), flags)
+	call(pMessageBoxW, 0, uintptr(str(text)), uintptr(str(ui.AppName)), flags)
 }
 
 // enableDarkMenus makes popup menus (tray, language) dark. It uses uxtheme's
@@ -261,66 +275,133 @@ func (w *settingsWindow) px(v float64) int32 { return int32(v*float64(w.dpi)/96 
 
 func (w *settingsWindow) font(sizePx float64, weight int) uintptr {
 	return call(pCreateFontW, uintptr(-w.px(sizePx)), 0, 0, 0, uintptr(weight),
-		0, 0, 0, 1 /*DEFAULT_CHARSET*/, 0, 0, 5 /*CLEARTYPE_QUALITY*/, 0, utf16("Segoe UI"))
+		0, 0, 0, 1 /*DEFAULT_CHARSET*/, 0, 0, 5 /*CLEARTYPE_QUALITY*/, 0, uintptr(str("Segoe UI")))
 }
 
-func (w *settingsWindow) create() {
+func (w *settingsWindow) create() error {
 	w.inst = call(pGetModuleHandleW, 0)
-	w.dpi = 96
-	if pGetDpiForSystem.Find() == nil {
-		w.dpi = int(call(pGetDpiForSystem))
-	}
-	for i, f := range ui.Fonts {
-		w.fonts[i] = w.font(f.Size, f.Weight)
-	}
 	w.cursorHand = call(pLoadCursorW, 0, 32649) // IDC_HAND
-
-	w.iconBig = call(pLoadImageW, w.inst, 1, 1 /*IMAGE_ICON*/, call(pGetSystemMetrics, 11), call(pGetSystemMetrics, 12), 0)
-	w.iconSmall = call(pLoadImageW, w.inst, 1, 1, call(pGetSystemMetrics, 49), call(pGetSystemMetrics, 50), 0)
-	w.iconHeader = call(pLoadImageW, w.inst, 1, 1, uintptr(w.px(34)), uintptr(w.px(34)), 0)
-
+	class := str(appID + "Window")
 	wc := wndClassEx{
 		wndProc:    windows.NewCallback(w.wndProc),
 		instance:   w.inst,
-		icon:       w.iconBig,
-		iconSm:     w.iconSmall,
 		cursor:     call(pLoadCursorW, 0, 32512 /*IDC_ARROW*/),
 		background: call(pCreateSolidBrush, colorRef(ui.Background)),
-		className:  wstr(appID + "Window"),
+		className:  (*uint16)(class),
 	}
 	wc.size = uint32(unsafe.Sizeof(wc))
-	call(pRegisterClassExW, uintptr(unsafe.Pointer(&wc)))
+	if r, _, err := pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); r == 0 {
+		return err
+	}
+	w.dpi = 96
+	if pGetDpiForSystem.Find() == nil { // Windows 10 1607+
+		w.dpi = int(call(pGetDpiForSystem))
+	}
 
-	ww, wh := w.outerSize()
-	x := (int32(call(pGetSystemMetrics, 0)) - ww) / 2
-	y := (int32(call(pGetSystemMetrics, 1)) - wh) / 2
-	w.hwnd = call(pCreateWindowExW, 0, utf16(appID+"Window"), utf16(ui.AppName), windowStyle,
-		uintptr(x), uintptr(y), uintptr(ww), uintptr(wh), 0, 0, w.inst, 0)
-	call(pSendMessageW, w.hwnd, wmSetIcon, 1, w.iconBig)
-	call(pSendMessageW, w.hwnd, wmSetIcon, 0, w.iconSmall)
+	r := winRect{0, 0, w.px(ui.Width), w.px(w.app.State().Height())}
+	call(pAdjustWindowRectEx, uintptr(unsafe.Pointer(&r)), windowStyle, 0, 0)
+	width, height := r.right-r.left, r.bottom-r.top
+	var work winRect
+	call(pSystemParametersInfoW, 0x30 /*SPI_GETWORKAREA*/, 0, uintptr(unsafe.Pointer(&work)), 0)
+	x := max(work.left, (work.left+work.right-width)/2)
+	y := max(work.top, (work.top+work.bottom-height)/2)
+	hwnd, _, err := pCreateWindowExW.Call(0, uintptr(class), uintptr(str(ui.AppName)), windowStyle,
+		uintptr(x), uintptr(y), uintptr(width), uintptr(height), 0, 0, w.inst, 0)
+	if hwnd == 0 {
+		return err
+	}
+	w.hwnd = hwnd
+	w.setDPI(windowDPI(hwnd, w.dpi)) // the monitor may differ from the system DPI
+	w.fit()
 
 	dark := int32(1) // dark title bar: attribute 20 on Windows 11 / 10 20H1+, 19 on older 10
 	if call(pDwmSetWindowAttribute, w.hwnd, 20, uintptr(unsafe.Pointer(&dark)), 4) != 0 {
 		call(pDwmSetWindowAttribute, w.hwnd, 19, uintptr(unsafe.Pointer(&dark)), 4)
 	}
 	winHwnd.Store(w.hwnd)
+	return nil
 }
 
-// outerSize returns the window size, frame included, for the current content.
-func (w *settingsWindow) outerSize() (width, height int32) {
-	r := winRect{0, 0, w.px(ui.Width), w.px(w.app.State().Height())}
-	call(pAdjustWindowRectEx, uintptr(unsafe.Pointer(&r)), windowStyle, 0, 0)
-	return r.right - r.left, r.bottom - r.top
+// windowDPI returns the DPI of the monitor a window is on, or def on old systems.
+func windowDPI(hwnd uintptr, def int) int {
+	if hwnd != 0 && pGetDpiForWindow.Find() == nil { // Windows 10 1607+
+		if dpi := int(call(pGetDpiForWindow, hwnd)); dpi != 0 {
+			return dpi
+		}
+	}
+	return def
+}
+
+// systemMetric is GetSystemMetrics for a given DPI.
+func systemMetric(index, dpi int) uintptr {
+	if pGetSystemMetricsForDpi.Find() == nil {
+		return call(pGetSystemMetricsForDpi, uintptr(index), uintptr(dpi))
+	}
+	return call(pGetSystemMetrics, uintptr(index))
+}
+
+// workArea returns the part of the window's monitor that the taskbar leaves free.
+func (w *settingsWindow) workArea() winRect {
+	mi := struct {
+		size          uint32
+		monitor, work winRect
+		flags         uint32
+	}{size: 40}
+	m := call(pMonitorFromWindow, w.hwnd, 2 /*MONITOR_DEFAULTTONEAREST*/)
+	call(pGetMonitorInfoW, m, uintptr(unsafe.Pointer(&mi)))
+	return mi.work
+}
+
+// setDPI (re)creates everything that depends on the DPI. On a small screen with a big
+// scale the window would not fit, so it uses the largest scale that does.
+func (w *settingsWindow) setDPI(dpi int) {
+	const frame = 44 // title bar and borders, in DIP
+	if r := w.workArea(); r.bottom > r.top {
+		dpi = min(dpi, int(float64(r.bottom-r.top)*96/(w.app.State().MaxHeight()+frame)))
+	}
+	w.dpi = dpi
+	for i, f := range ui.Fonts {
+		if w.fonts[i] != 0 {
+			call(pDeleteObject, w.fonts[i])
+		}
+		w.fonts[i] = w.font(f.Size, f.Weight)
+	}
+	old := []uintptr{w.iconBig, w.iconSmall, w.iconHeader}
+	load := func(width, height uintptr) uintptr {
+		return call(pLoadImageW, w.inst, 1, 1 /*IMAGE_ICON*/, width, height, 0)
+	}
+	w.iconBig = load(systemMetric(11, dpi), systemMetric(12, dpi))   // SM_CXICON, SM_CYICON
+	w.iconSmall = load(systemMetric(49, dpi), systemMetric(50, dpi)) // SM_CXSMICON, SM_CYSMICON
+	w.iconHeader = load(uintptr(w.px(34)), uintptr(w.px(34)))
+	call(pSendMessageW, w.hwnd, wmSetIcon, 1, w.iconBig)
+	call(pSendMessageW, w.hwnd, wmSetIcon, 0, w.iconSmall)
+	for _, h := range old {
+		if h != 0 {
+			call(pDestroyIcon, h)
+		}
+	}
+}
+
+// fit gives the window the size its content needs. The size of the frame is measured,
+// because how it scales with the DPI depends on the Windows version.
+func (w *settingsWindow) fit() {
+	if call(pIsIconic, w.hwnd) != 0 {
+		return // show does it later
+	}
+	var outer, client winRect
+	call(pGetWindowRect, w.hwnd, uintptr(unsafe.Pointer(&outer)))
+	call(pGetClientRect, w.hwnd, uintptr(unsafe.Pointer(&client)))
+	dw := w.px(ui.Width) - client.right
+	dh := w.px(w.app.State().Height()) - client.bottom
+	if dw != 0 || dh != 0 {
+		call(pSetWindowPos, w.hwnd, 0, 0, 0, uintptr(outer.right-outer.left+dw), uintptr(outer.bottom-outer.top+dh),
+			0x2|0x4|0x10 /*NOMOVE|NOZORDER|NOACTIVATE*/)
+	}
 }
 
 // refresh follows a new snapshot: the height changes when a notice comes or goes.
 func (w *settingsWindow) refresh() {
-	width, height := w.outerSize()
-	var r winRect
-	call(pGetWindowRect, w.hwnd, uintptr(unsafe.Pointer(&r)))
-	if r.bottom-r.top != height || r.right-r.left != width {
-		call(pSetWindowPos, w.hwnd, 0, 0, 0, uintptr(width), uintptr(height), 0x2|0x4|0x10 /*NOMOVE|NOZORDER|NOACTIVATE*/)
-	}
+	w.fit()
 	w.invalidate()
 	w.tray.update()
 }
@@ -329,28 +410,44 @@ func (w *settingsWindow) show() {
 	w.app.Refresh() // what other programs changed while hidden
 	call(pShowWindow, w.hwnd, 1 /*SW_SHOWNORMAL*/)
 	call(pSetForegroundWindow, w.hwnd)
+	w.fit()
 }
 
 func (w *settingsWindow) invalidate() { call(pInvalidateRect, w.hwnd, 0, 0) }
 
 // ---------------------------------------------------------------- drawing
 
-// ensureBuffer (re)creates the off-screen DIB section matching the client size.
-func (w *settingsWindow) ensureBuffer(hdc uintptr, width, height int) {
-	if w.memDC != 0 && w.cv.W == width && w.cv.H == height {
-		return
+// ensureBuffer (re)creates the off-screen DIB section matching the client size. It
+// returns false if Windows has no memory for it.
+func (w *settingsWindow) ensureBuffer(hdc uintptr, width, height int) bool {
+	if w.dib != 0 && w.cv.W == width && w.cv.H == height {
+		return true
 	}
-	if w.memDC != 0 {
-		call(pSelectObject, w.memDC, w.oldBmp)
-		call(pDeleteObject, w.dib)
-	} else {
-		w.memDC = call(pCreateCompatibleDC, hdc)
-	}
+	w.freeBuffer()
 	bi := bitmapInfoHeader{size: 40, width: int32(width), height: -int32(height), planes: 1, bitCount: 32}
 	var pix unsafe.Pointer
+	w.memDC = call(pCreateCompatibleDC, hdc)
 	w.dib = call(pCreateDIBSection, hdc, uintptr(unsafe.Pointer(&bi)), 0, uintptr(unsafe.Pointer(&pix)), 0, 0)
+	if w.memDC == 0 || w.dib == 0 || pix == nil {
+		w.freeBuffer()
+		return false
+	}
 	w.oldBmp = call(pSelectObject, w.memDC, w.dib)
 	w.cv = canvas.Canvas{Pix: unsafe.Slice((*byte)(pix), width*height*4), W: width, H: height, Stride: width * 4}
+	return true
+}
+
+func (w *settingsWindow) freeBuffer() {
+	if w.oldBmp != 0 {
+		call(pSelectObject, w.memDC, w.oldBmp)
+	}
+	if w.dib != 0 {
+		call(pDeleteObject, w.dib)
+	}
+	if w.memDC != 0 {
+		call(pDeleteDC, w.memDC)
+	}
+	w.memDC, w.dib, w.oldBmp, w.cv = 0, 0, 0, canvas.Canvas{}
 }
 
 func (w *settingsWindow) paint() {
@@ -361,10 +458,9 @@ func (w *settingsWindow) paint() {
 	var rc winRect
 	call(pGetClientRect, w.hwnd, uintptr(unsafe.Pointer(&rc)))
 	width, height := int(rc.right), int(rc.bottom)
-	if width <= 0 || height <= 0 {
-		return
+	if width <= 0 || height <= 0 || !w.ensureBuffer(hdc, width, height) {
+		return // the class background stays; the next repaint tries again
 	}
-	w.ensureBuffer(hdc, width, height)
 	call(pGdiFlush) // GDI must be done with the buffer before Go writes to it
 
 	w.scene = ui.Layout(w.app.State(), w.page, w.hover, w.dpi)
@@ -378,7 +474,7 @@ func (w *settingsWindow) paint() {
 		call(pSelectObject, w.memDC, w.fonts[t.Font])
 		call(pSetTextColor, w.memDC, colorRef(t.Color))
 		r := gdiRect(t.Rect)
-		call(pDrawTextW, w.memDC, utf16(t.S), ^uintptr(0), uintptr(unsafe.Pointer(&r)), drawFlags[t.Align])
+		call(pDrawTextW, w.memDC, uintptr(str(t.S)), ^uintptr(0), uintptr(unsafe.Pointer(&r)), drawFlags[t.Align])
 	}
 	call(pBitBlt, hdc, 0, 0, uintptr(width), uintptr(height), w.memDC, 0, 0, 0x00CC0020 /*SRCCOPY*/)
 }
@@ -410,7 +506,7 @@ func (w *settingsWindow) click(id ui.ID) {
 	case ui.Autostart:
 		if w.app.State().Autostart == autostart.Disabled {
 			// Only the user can turn it on again, in the system's own page.
-			call(pShellExecuteW, w.hwnd, utf16("open"), utf16("ms-settings:startupapps"), 0, 0, 1)
+			call(pShellExecuteW, w.hwnd, uintptr(str("open")), uintptr(str("ms-settings:startupapps")), 0, 0, 1)
 			break
 		}
 		w.app.ToggleAutostart()
@@ -423,7 +519,7 @@ func (w *settingsWindow) click(id ui.ID) {
 	case ui.Back:
 		w.page, w.hover = ui.Main, ui.None
 	case ui.Link:
-		call(pShellExecuteW, w.hwnd, utf16("open"), utf16(creditURL), 0, 0, 1)
+		call(pShellExecuteW, w.hwnd, uintptr(str("open")), uintptr(str(creditURL)), 0, 0, 1)
 	}
 	w.invalidate()
 }
@@ -441,10 +537,10 @@ func (w *settingsWindow) languageMenu() {
 	}
 	m := call(pCreatePopupMenu)
 	defer call(pDestroyMenu, m)
-	call(pAppendMenuW, m, check(cur == i18n.Auto), base, utf16(st.Lang.T("auto")))
+	call(pAppendMenuW, m, check(cur == i18n.Auto), base, uintptr(str(st.Lang.T("auto"))))
 	call(pAppendMenuW, m, mfSeparator, 0, 0)
 	for i, l := range i18n.All {
-		call(pAppendMenuW, m, check(cur == l.Code), uintptr(base+1+i), utf16(l.Name))
+		call(pAppendMenuW, m, check(cur == l.Code), uintptr(base+1+i), uintptr(str(l.Name)))
 	}
 	for _, h := range w.scene.Areas {
 		if h.ID != ui.Language {
@@ -470,7 +566,9 @@ func (w *settingsWindow) wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmEraseBkgnd:
-		return 1 // everything is painted in wmPaint (no flicker)
+		if w.dib != 0 {
+			return 1 // everything is painted in wmPaint (no flicker)
+		}
 
 	case wmMouseMove:
 		if !w.tracking { // ask for wmMouseLeave to clear the hover state
@@ -514,12 +612,34 @@ func (w *settingsWindow) wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		}
 
 	case wmClose:
-		if w.app.State().Settings.CloseToTray {
+		switch {
+		case !w.app.State().Settings.CloseToTray:
+			quit()
+		case !w.tray.added: // hidden, there would be no way back
+			call(pShowWindow, hwnd, 6 /*SW_MINIMIZE*/)
+		default:
 			call(pShowWindow, hwnd, 0) // SW_HIDE: keep running in the tray
 			w.page = ui.Main
-		} else {
-			quit()
 		}
+		return 0
+
+	case wmDpiChanged:
+		w.setDPI(int(wParam & 0xFFFF))
+		r := *(**winRect)(unsafe.Pointer(&lParam)) // where Windows suggests to put it
+		call(pSetWindowPos, hwnd, 0, uintptr(r.left), uintptr(r.top), uintptr(r.right-r.left), uintptr(r.bottom-r.top),
+			0x4|0x10 /*NOZORDER|NOACTIVATE*/)
+		w.fit()
+		w.invalidate()
+		w.tray.loadIcons()
+		w.tray.update()
+		return 0
+
+	case wmDisplayChange:
+		w.tray.loadIcons()
+		w.tray.update()
+
+	case wmTimer:
+		w.tray.retry()
 		return 0
 
 	case wmShow:

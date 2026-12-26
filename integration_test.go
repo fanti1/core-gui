@@ -147,6 +147,31 @@ func TestOpenOnlyCS2(t *testing.T) {
 	}
 }
 
+// B1: a PID and its start time identify a process, so two processes with the same name
+// are told apart.
+func TestStartTimeIsUnique(t *testing.T) {
+	a, _ := startFakeCS2(t)
+	time.Sleep(20 * time.Millisecond) // Linux counts in 10 ms ticks
+	b, _ := startFakeCS2(t)
+	var start [2]uint64
+	for i, pid := range []int{a, b} {
+		for range 2 { // and it does not change
+			p, err := system{}.Open(pid, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if start[i] != 0 && start[i] != p.Start() {
+				t.Error("the start time changed")
+			}
+			start[i] = p.Start()
+			p.Close()
+		}
+	}
+	if start[0] == start[1] {
+		t.Error("two processes with the same start time")
+	}
+}
+
 func TestRealTopology(t *testing.T) {
 	topo, err := system{}.Topology()
 	if err != nil {

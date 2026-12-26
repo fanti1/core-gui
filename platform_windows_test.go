@@ -4,10 +4,13 @@
 package main
 
 import (
+	"os/user"
+	"slices"
 	"testing"
 
 	"coregui/internal/autostart"
 	"coregui/internal/cpu"
+	"coregui/internal/enforcer"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
@@ -77,5 +80,39 @@ func TestAutostartRegistry(t *testing.T) {
 	check(autostart.Off)
 	if err := s.SetAutostart(false); err == nil {
 		t.Error("removing a missing entry must report the failure")
+	}
+}
+
+// B3: a CS2 that Windows does not let us change, like one started as administrator.
+func TestRealAccessDenied(t *testing.T) {
+	pid, _ := startFakeCS2(t)
+	me, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Leave this user only the right to read basic information.
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;0x1000;;;" + me.Uid + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.OpenProcess(windows.WRITE_DAC, false, uint32(pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	if err := windows.SetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+	before := osAffinity(t, pid)
+	s := newTestEnforcer(t, cpu.Core0, pid).Step()
+	if s.State != enforcer.NoPermission || !slices.Equal(s.PIDs, []int{pid}) {
+		t.Errorf("%+v", s)
+	}
+	if got := osAffinity(t, pid); got != before {
+		t.Errorf("the affinity changed to %v", got)
 	}
 }

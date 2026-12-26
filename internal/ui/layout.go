@@ -84,16 +84,19 @@ func (s *State) statusCardHeight() float64 {
 	return 82 + float64(rows)*26 + 24 + 44
 }
 
-func (s *State) noticeHeight() float64 {
-	if s.Notice == nil {
-		return 0
-	}
-	return 46 + 14
-}
+const noticeHeight = 46 + 14
 
 // Height is the client height of the window in DIP. It changes with the notice.
 func (s *State) Height() float64 {
-	return 68 + s.statusCardHeight() + 14 + 22 + 46 + 16 + 22 + 132 + 14 + s.noticeHeight() + 18 + 14
+	if s.Notice == nil {
+		return s.MaxHeight() - noticeHeight
+	}
+	return s.MaxHeight()
+}
+
+// MaxHeight is the height with a notice.
+func (s *State) MaxHeight() float64 {
+	return 68 + s.statusCardHeight() + 14 + 22 + 46 + 16 + 22 + 132 + 14 + noticeHeight + 18 + 14
 }
 
 // Layout places everything on a page. hover is the area under the mouse.
@@ -228,7 +231,7 @@ func (s *Scene) main(st *State, hover ID) {
 	if st.Notice != nil {
 		s.card(16, y, 364, y+46, 9, cRed, cCard)
 		s.text(st.NoticeText(), 28, y+5, 324, 36, FontBody, cText, Wrap)
-		y += st.noticeHeight()
+		y += noticeHeight
 	}
 
 	// Footer: About link and credit.

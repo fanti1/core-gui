@@ -29,6 +29,8 @@ var (
 	pGetCursorPos             = user32.NewProc("GetCursorPos")
 	pRegisterWindowMessageW   = user32.NewProc("RegisterWindowMessageW")
 	pCreateIconFromResourceEx = user32.NewProc("CreateIconFromResourceEx")
+	pSetTimer                 = user32.NewProc("SetTimer")
+	pKillTimer                = user32.NewProc("KillTimer")
 	pSetMenuDefaultItem       = user32.NewProc("SetMenuDefaultItem")
 )
 
@@ -82,19 +84,42 @@ type trayIcon struct {
 	app            *app.App
 	win            *settingsWindow
 	icons          map[color.RGBA]uintptr
+	iconSize       int
 	taskbarCreated uintptr // message Explorer broadcasts after restarting
+	added          bool
+	notify         func(action uintptr, d *notifyIconData) bool // Shell_NotifyIconW
+	failures       int
 }
 
-// init creates one HICON per color at the exact small-icon size (crisp at any DPI).
 func (t *trayIcon) init() {
-	size := int(call(pGetSystemMetrics, 49)) // SM_CXSMICON
-	t.icons = map[color.RGBA]uintptr{}
+	t.notify = func(action uintptr, d *notifyIconData) bool {
+		return call(pShellNotifyIconW, action, uintptr(unsafe.Pointer(d))) != 0
+	}
+	t.taskbarCreated = call(pRegisterWindowMessageW, uintptr(str("TaskbarCreated")))
+	t.loadIcons()
+}
+
+// loadIcons creates one HICON per color at the exact size the taskbar uses, so they
+// are crisp at any DPI. It does nothing if that size did not change.
+func (t *trayIcon) loadIcons() {
+	taskbar := call(pFindWindowW, uintptr(str("Shell_TrayWnd")), 0)
+	size := int(systemMetric(49, windowDPI(taskbar, t.win.dpi))) // SM_CXSMICON
+	if size == t.iconSize {
+		return
+	}
+	old := t.icons
+	t.icons, t.iconSize = map[color.RGBA]uintptr{}, size
 	for _, c := range []color.RGBA{icon.Gray, icon.Green, icon.Red} {
 		bits := icon.ImageData(icon.Draw(size, c)) // DIB = icon resource format
 		t.icons[c] = call(pCreateIconFromResourceEx, uintptr(unsafe.Pointer(&bits[0])), uintptr(len(bits)),
 			1 /*fIcon*/, 0x00030000 /*version*/, uintptr(size), uintptr(size), 0)
 	}
-	t.taskbarCreated = call(pRegisterWindowMessageW, utf16("TaskbarCreated"))
+	if t.added {
+		t.update()
+	}
+	for _, h := range old {
+		call(pDestroyIcon, h)
+	}
 }
 
 // iconColor maps a state to the color of the tray icon.
@@ -120,22 +145,52 @@ func (t *trayIcon) data(flags uint32) *notifyIconData {
 	return d
 }
 
+const (
+	trayTimer    = 1
+	trayRetryMs  = 2000
+	trayPatience = 15 // failed attempts before showing the window instead
+)
+
+// add puts the icon in the tray. At logon the taskbar may not exist yet: then a timer
+// tries again.
 func (t *trayIcon) add() {
-	call(pShellNotifyIconW, nimAdd, uintptr(unsafe.Pointer(t.data(nifMsg|nifIcon|nifTip))))
+	t.added = t.notify(nimAdd, t.data(nifMsg|nifIcon|nifTip))
+	if t.added {
+		t.failures = 0
+		call(pKillTimer, t.win.hwnd, trayTimer)
+		return
+	}
+	t.failures++
+	call(pSetTimer, t.win.hwnd, trayTimer, trayRetryMs, 0)
+}
+
+// retry runs on the timer. An app started hidden must not stay invisible, so after a
+// while the window is shown.
+func (t *trayIcon) retry() {
+	t.add()
+	if !t.added && t.failures == trayPatience {
+		t.win.show()
+	}
 }
 
 func (t *trayIcon) update() {
-	call(pShellNotifyIconW, nimModify, uintptr(unsafe.Pointer(t.data(nifIcon|nifTip))))
+	if !t.added {
+		return // the timer is on it
+	}
+	if !t.notify(nimModify, t.data(nifIcon|nifTip)) {
+		t.remove()
+		t.add()
+	}
 }
 
 func (t *trayIcon) remove() {
-	call(pShellNotifyIconW, nimDelete, uintptr(unsafe.Pointer(t.data(0))))
+	t.notify(nimDelete, t.data(0))
 }
 
 // menu shows the right-click menu at the cursor and runs the chosen command.
 func (t *trayIcon) menu() {
 	m := call(pCreatePopupMenu)
-	add := func(flags uintptr, id uintptr, text string) { call(pAppendMenuW, m, flags, id, utf16(text)) }
+	add := func(flags uintptr, id uintptr, text string) { call(pAppendMenuW, m, flags, id, uintptr(str(text))) }
 	check := func(on bool) uintptr {
 		if on {
 			return mfChecked
