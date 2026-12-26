@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 fanti1
 
-package main
+// Package i18n has the built-in translations. "auto" follows the OS language and
+// falls back to English.
+package i18n
 
 import (
 	"fmt"
 	"strings"
-	"sync/atomic"
 )
 
-// Built-in translations. "auto" follows the OS language and falls back to English.
-
-type language struct {
-	code, name string
+// Language is one built-in translation. It never changes after init.
+type Language struct {
+	Code, Name string
 	text       map[string]string
 }
 
-var languages = []language{
+// All lists the built-in languages. English is first and is the fallback.
+var All = []Language{
 	{"en", "English", map[string]string{
 		"tagline": "Keeps CS2 off Core 0, automatically.", "open": "Open", "exit": "Exit", "status": "Status",
 		"waiting": "Waiting for CS2...", "running_ok": "✔ CS2 without %s (PID %s)", "running_err": "✖ Failed on CS2 (PID %s)",
@@ -109,61 +110,45 @@ var languages = []language{
 	}},
 }
 
-var (
-	langSetting atomic.Value             // "auto" or a language code
-	current     atomic.Pointer[language] // resolved language in use
-)
+// Auto is the setting that follows the OS language.
+const Auto = "auto"
 
-// applyLanguage sets the language ("auto" or a code) and resolves it.
-func applyLanguage(setting string) {
-	langSetting.Store(setting)
-	l := findLanguage(setting)
-	if l == nil {
-		l = findLanguage(detectLanguage())
-	}
-	current.Store(l)
-}
-
-func languageSetting() string {
-	s, _ := langSetting.Load().(string)
-	if s == "" {
-		return "auto"
-	}
-	return s
-}
-
-func findLanguage(code string) *language {
-	for i := range languages {
-		if languages[i].code == code {
-			return &languages[i]
+// Find returns the language with the given code, or nil.
+func Find(code string) *Language {
+	for i := range All {
+		if All[i].Code == code {
+			return &All[i]
 		}
 	}
 	return nil
 }
 
-// detectLanguage matches the OS UI languages ("pt-BR", "pt_BR.UTF-8"...) to a built-in one.
-func detectLanguage() string {
-	for _, tag := range systemLanguages() {
+// Resolve returns the language for a setting ("auto" or a code). "auto" and unknown
+// codes match the OS languages ("pt-BR", "pt_BR.UTF-8"...) and fall back to English.
+func Resolve(setting string, system []string) *Language {
+	if l := Find(setting); l != nil {
+		return l
+	}
+	for _, tag := range system {
 		base, _, _ := strings.Cut(strings.ToLower(tag), "-")
 		base, _, _ = strings.Cut(base, "_")
-		if findLanguage(base) != nil {
-			return base
+		if l := Find(base); l != nil {
+			return l
 		}
 	}
-	return "en"
+	return &All[0]
 }
 
-// T returns the text for key in the current language, falling back to English.
-func T(key string) string {
-	if l := current.Load(); l != nil {
-		if s, ok := l.text[key]; ok {
-			return s
-		}
+// T returns the text for key, falling back to English.
+func (l *Language) T(key string) string {
+	if s, ok := l.text[key]; ok {
+		return s
 	}
-	return languages[0].text[key]
+	return All[0].text[key]
 }
 
-func Tf(key string, args ...any) string { return fmt.Sprintf(T(key), args...) }
+// Tf formats the text for key.
+func (l *Language) Tf(key string, args ...any) string { return fmt.Sprintf(l.T(key), args...) }
 
 // Texts for the window's legend, options and About page, merged into each language.
 var moreText = map[string]map[string]string{
@@ -200,9 +185,9 @@ var moreText = map[string]map[string]string{
 }
 
 func init() {
-	for i := range languages {
-		for k, v := range moreText[languages[i].code] {
-			languages[i].text[k] = v
+	for i := range All {
+		for k, v := range moreText[All[i].Code] {
+			All[i].text[k] = v
 		}
 	}
 }
