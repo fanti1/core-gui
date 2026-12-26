@@ -25,7 +25,7 @@
 
 <p align="center">
   <a href="https://github.com/fanti1/core-gui/releases/latest">
-    <img src="https://img.shields.io/github/v/release/fanti1/core-gui?style=flat-square&cacheSeconds=1800&label=versi%C3%B3n&color=2ed573" alt="Última versión">
+    <img src="https://img.shields.io/github/v/release/fanti1/core-gui?style=flat-square&cacheSeconds=300&label=versi%C3%B3n&color=2ed573" alt="Última versión">
   </a>
   <a href="https://github.com/fanti1/core-gui/releases">
     <img src="https://img.shields.io/github/downloads/fanti1/core-gui/total?style=flat-square&cacheSeconds=1800&label=descargas&color=2ed573" alt="Descargas">
