@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io/fs"
 	"slices"
+	"time"
 
 	"coregui/internal/cpu"
 )
@@ -21,6 +22,17 @@ var (
 	ErrGone = errors.New("not a running CS2")
 	// ErrRejected means the OS accepted the call but the affinity did not change.
 	ErrRejected = errors.New("rejected")
+)
+
+// Another program that keeps undoing the change (Process Lasso, for example) is not
+// fought forever: after conflictCount reversals within conflictWindow the enforcer
+// tries again only after retryMin, then twice as long each time, up to retryMax. The
+// conflict is over when a change lasts for conflictWindow.
+const (
+	conflictCount  = 3
+	conflictWindow = time.Minute
+	retryMin       = 30 * time.Second
+	retryMax       = 5 * time.Minute
 )
 
 // Process is one CS2 process, already checked to be CS2. Every call acts on that very
@@ -49,6 +61,7 @@ const (
 	Applying                  // about to change the affinity
 	Verified                  // affinity applied and read back
 	Paused                    // the user asked to leave CS2 alone
+	Conflict                  // another program keeps changing the affinity back
 	NoPermission              // the OS denies access to CS2
 	Unsupported               // this machine cannot be described by a mask
 	Failed                    // could not apply or verify, see Err
@@ -92,6 +105,12 @@ type proc struct {
 
 	applied  cpu.Mask // what CoreGUI set last (0 if it never changed this process)
 	original cpu.Mask // what the process had before that
+
+	holding   bool          // the last change worked, so a different affinity is a reversal
+	appliedAt time.Time     // when it was made
+	reversals []time.Time   // the latest ones, at most conflictCount
+	delay     time.Duration // > 0 during a conflict: current pause between attempts
+	retryAt   time.Time
 }
 
 // Enforcer is used by one goroutine at a time.
@@ -100,6 +119,7 @@ type Enforcer struct {
 	OnApplying func(Status)
 
 	sys     System
+	now     func() time.Time
 	mode    cpu.Mode
 	paused  bool
 	topo    cpu.Topology
@@ -109,8 +129,9 @@ type Enforcer struct {
 	procs []*proc
 }
 
-func New(sys System, mode cpu.Mode) *Enforcer {
-	e := &Enforcer{sys: sys, mode: mode}
+// New takes the clock as a parameter, so tests do not have to wait.
+func New(sys System, mode cpu.Mode, now func() time.Time) *Enforcer {
+	e := &Enforcer{sys: sys, mode: mode, now: now}
 	e.topo, e.topoErr = sys.Topology()
 	return e
 }
@@ -119,7 +140,22 @@ func New(sys System, mode cpu.Mode) *Enforcer {
 func (e *Enforcer) Topology() cpu.Topology { return e.topo }
 
 // SetMode changes what to remove. The next Step applies it.
-func (e *Enforcer) SetMode(m cpu.Mode) { e.mode = m }
+func (e *Enforcer) SetMode(m cpu.Mode) {
+	e.mode = m
+	e.Retry()
+}
+
+// Retry forgets the conflicts, so the next Step tries again at once.
+func (e *Enforcer) Retry() {
+	for _, p := range e.procs {
+		p.settle()
+	}
+}
+
+// settle ends a conflict.
+func (p *proc) settle() {
+	p.holding, p.reversals, p.delay = false, nil, 0
+}
 
 // SetPaused stops or resumes the changes. Pausing gives CS2 its previous CPUs back.
 func (e *Enforcer) SetPaused(on bool) {
@@ -210,14 +246,14 @@ func (e *Enforcer) Step() Status {
 
 	result := e.status(Verified, nil)
 	for _, p := range slices.Clone(e.procs) {
-		actual, err := e.enforce(p, want)
+		actual, state, err := e.enforce(p, want)
 		if errors.Is(err, ErrGone) { // closed meanwhile
 			e.forget(p)
 			continue
 		}
 		result.Actual |= actual
-		if err != nil {
-			result.State, result.Err = failure(err), err
+		if state > result.State { // states are ordered by how much they matter
+			result.State, result.Err = state, err
 		}
 	}
 	if len(e.procs) == 0 {
@@ -290,17 +326,69 @@ func (e *Enforcer) forget(p *proc) {
 	e.procs = slices.DeleteFunc(e.procs, func(o *proc) bool { return o == p })
 }
 
-// enforce makes p use exactly the CPUs in want and returns the affinity it ended with.
-func (e *Enforcer) enforce(p *proc, want cpu.Mask) (cpu.Mask, error) {
-	if p.curErr == nil && p.cur == want {
+// enforce makes p use the CPUs in want. It returns the affinity it ended with, and
+// Verified, Conflict or the state that describes err.
+func (e *Enforcer) enforce(p *proc, want cpu.Mask) (cpu.Mask, State, error) {
+	now := e.now()
+	if p.curErr == nil && (p.cur == want || p.tried == want && p.applied != 0 && p.cur == p.applied) {
 		p.tried = want
-		return want, nil
+		if p.delay > 0 {
+			if now.Sub(p.appliedAt) < conflictWindow {
+				return p.cur, Conflict, nil // right for now, but not for long enough
+			}
+			p.settle()
+		}
+		return p.cur, Verified, nil
+	}
+	if p.tried == want && p.reversed(now) {
+		return p.cur, Conflict, nil
 	}
 	if p.tried != want && e.OnApplying != nil {
 		e.OnApplying(e.status(Applying, nil))
 	}
 	p.tried = want
-	// One handle for everything below: what is checked is what is changed.
+	cur, err := e.apply(p, want)
+	if err != nil {
+		p.holding = false
+		return cur, failure(err), err
+	}
+	p.holding, p.appliedAt = true, now
+	if p.delay > 0 {
+		return cur, Conflict, nil
+	}
+	return cur, Verified, nil
+}
+
+// reversed notes that the affinity is not the wanted one, and reports whether to wait
+// instead of changing it again.
+func (p *proc) reversed(now time.Time) (wait bool) {
+	if p.delay > 0 {
+		if now.Before(p.retryAt) {
+			return true
+		}
+		p.delay = min(2*p.delay, retryMax)
+		p.retryAt = now.Add(p.delay)
+		return false
+	}
+	if !p.holding {
+		return false
+	}
+	p.holding = false
+	if p.reversals = append(p.reversals, now); len(p.reversals) < conflictCount {
+		return false
+	}
+	if now.Sub(p.reversals[0]) > conflictWindow {
+		p.reversals = p.reversals[1:]
+		return false
+	}
+	p.delay = retryMin
+	p.retryAt = now.Add(p.delay)
+	return true
+}
+
+// apply changes the affinity of p and reads it back.
+func (e *Enforcer) apply(p *proc, want cpu.Mask) (cpu.Mask, error) {
+	// One handle for everything: what is checked is what is changed.
 	h, err := e.open(p, true)
 	if err != nil {
 		return p.cur, err
@@ -314,14 +402,17 @@ func (e *Enforcer) enforce(p *proc, want cpu.Mask) (cpu.Mask, error) {
 		return before, err
 	}
 	cur, err := h.Affinity()
-	if err == nil {
-		if p.applied == 0 {
-			p.original = before
-		}
-		p.applied = cur
+	if err != nil {
+		return before, err
 	}
-	if err == nil && cur != want {
-		err = ErrRejected
+	// Linux grants only the CPUs of the process's cpuset. Fewer CPUs than asked for are
+	// fine, as long as every excluded one is gone.
+	if cur == 0 || cur&^want != 0 {
+		return cur, ErrRejected
 	}
-	return cur, err
+	if p.applied == 0 {
+		p.original = before
+	}
+	p.applied = cur
+	return cur, nil
 }

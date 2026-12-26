@@ -84,7 +84,7 @@ func (o onlyFake) Find() ([]int, error) {
 
 func newTestEnforcer(t *testing.T, mode cpu.Mode, pids ...int) *enforcer.Enforcer {
 	t.Helper()
-	e := enforcer.New(onlyFake{pids: pids}, mode)
+	e := enforcer.New(onlyFake{pids: pids}, mode, time.Now)
 	if e.Topology().All().Count() < 2 {
 		t.Skipf("needs at least 2 CPUs, has %v", e.Topology())
 	}

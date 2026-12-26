@@ -51,6 +51,8 @@ var All = []Language{
 		"paused_text":        "CoreGUI is not changing CS2. The previous CPUs were restored.",
 		"pause":              "Pause",
 		"resume":             "Resume",
+		"conflict":           "Another program changes CS2 back",
+		"conflict_text":      "Maybe Process Lasso. Turn off its rule for CS2. Until then, CoreGUI tries less often.",
 	}},
 	{"pt", "Português", map[string]string{
 		"tagline":            "Tira o Core 0 do CS2, automaticamente.",
@@ -98,6 +100,8 @@ var All = []Language{
 		"paused_text":        "O CoreGUI não está mudando o CS2. As CPUs anteriores foram restauradas.",
 		"pause":              "Pausar",
 		"resume":             "Retomar",
+		"conflict":           "Outro programa desfaz a mudança",
+		"conflict_text":      "Talvez o Process Lasso. Desligue a regra dele para o CS2. Até lá, o CoreGUI tenta menos vezes.",
 	}},
 	{"es", "Español", map[string]string{
 		"tagline":            "Mantiene CS2 fuera del Core 0, automáticamente.",
@@ -145,6 +149,8 @@ var All = []Language{
 		"paused_text":        "CoreGUI no está cambiando CS2. Se restauraron las CPU anteriores.",
 		"pause":              "Pausar",
 		"resume":             "Reanudar",
+		"conflict":           "Otro programa deshace el cambio",
+		"conflict_text":      "Quizá Process Lasso. Desactiva su regla para CS2. Mientras tanto, CoreGUI lo intenta menos.",
 	}},
 	{"ru", "Русский", map[string]string{
 		"tagline":            "Автоматически убирает Core 0 у CS2.",
@@ -192,6 +198,8 @@ var All = []Language{
 		"paused_text":        "CoreGUI не изменяет CS2. Прежние CPU возвращены.",
 		"pause":              "Приостановить",
 		"resume":             "Возобновить",
+		"conflict":           "Другая программа отменяет изменение",
+		"conflict_text":      "Возможно, Process Lasso. Отключите в нём правило для CS2. Пока CoreGUI пробует реже.",
 	}},
 	{"uk", "Українська", map[string]string{
 		"tagline":            "Автоматично прибирає Core 0 у CS2.",
@@ -239,6 +247,8 @@ var All = []Language{
 		"paused_text":        "CoreGUI не змінює CS2. Попередні CPU повернено.",
 		"pause":              "Призупинити",
 		"resume":             "Продовжити",
+		"conflict":           "Інша програма скасовує зміну",
+		"conflict_text":      "Можливо, Process Lasso. Вимкніть у ньому правило для CS2. Поки що CoreGUI пробує рідше.",
 	}},
 	{"de", "Deutsch", map[string]string{
 		"tagline":            "Hält CS2 automatisch von Core 0 fern.",
@@ -286,6 +296,8 @@ var All = []Language{
 		"paused_text":        "CoreGUI ändert CS2 nicht. Die vorherigen CPUs sind wieder aktiv.",
 		"pause":              "Pausieren",
 		"resume":             "Fortsetzen",
+		"conflict":           "Ein anderes Programm macht es rückgängig",
+		"conflict_text":      "Vielleicht Process Lasso. Schalte dort die Regel für CS2 aus. CoreGUI versucht es seltener.",
 	}},
 	{"fr", "Français", map[string]string{
 		"tagline":            "Éloigne CS2 du Core 0, automatiquement.",
@@ -333,6 +345,8 @@ var All = []Language{
 		"paused_text":        "CoreGUI ne modifie pas CS2. Les CPU précédents ont été rétablis.",
 		"pause":              "Mettre en pause",
 		"resume":             "Reprendre",
+		"conflict":           "Un autre programme annule le réglage",
+		"conflict_text":      "Peut-être Process Lasso. Désactivez sa règle pour CS2. CoreGUI réessaie moins souvent.",
 	}},
 	{"pl", "Polski", map[string]string{
 		"tagline":            "Automatycznie odsuwa CS2 od Core 0.",
@@ -380,6 +394,8 @@ var All = []Language{
 		"paused_text":        "CoreGUI nie zmienia CS2. Przywrócono poprzednie CPU.",
 		"pause":              "Wstrzymaj",
 		"resume":             "Wznów",
+		"conflict":           "Inny program cofa zmianę",
+		"conflict_text":      "Może Process Lasso. Wyłącz w nim regułę dla CS2. Do tego czasu CoreGUI próbuje rzadziej.",
 	}},
 	{"tr", "Türkçe", map[string]string{
 		"tagline":            "CS2'yi otomatik olarak Core 0'dan uzak tutar.",
@@ -427,6 +443,8 @@ var All = []Language{
 		"paused_text":        "CoreGUI, CS2'yi değiştirmiyor. Önceki CPU'lar geri yüklendi.",
 		"pause":              "Duraklat",
 		"resume":             "Sürdür",
+		"conflict":           "Başka bir program değişikliği geri alıyor",
+		"conflict_text":      "Belki Process Lasso. CS2 kuralını kapatın. O zamana dek CoreGUI daha seyrek dener.",
 	}},
 	{"zh", "简体中文", map[string]string{
 		"tagline":            "自动让 CS2 避开 Core 0。",
@@ -474,5 +492,7 @@ var All = []Language{
 		"paused_text":        "CoreGUI 当前不更改 CS2。已恢复之前的 CPU 设置。",
 		"pause":              "暂停",
 		"resume":             "继续",
+		"conflict":           "另一个程序撤销了更改",
+		"conflict_text":      "可能是 Process Lasso。请关闭其针对 CS2 的规则。在此之前 CoreGUI 会降低重试频率。",
 	}},
 }

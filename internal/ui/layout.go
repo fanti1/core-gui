@@ -125,7 +125,7 @@ func (s *Scene) main(st *State, hover ID) {
 	switch {
 	case st.Status.State == enforcer.Verified:
 		dot = cAccent
-	case st.Status.State == enforcer.Paused:
+	case st.Status.State == enforcer.Paused || st.Status.State == enforcer.Conflict:
 		dot = cAmber
 	case bad:
 		dot = cRed

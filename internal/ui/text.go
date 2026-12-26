@@ -52,6 +52,8 @@ func (s *State) StatusLines() (title, detail string) {
 		return l.Tf("verified", s.ModeName(st.Mode)), l.Tf("verified_text", st.Actual, joinInts(st.PIDs))
 	case enforcer.Paused:
 		return l.T("paused"), l.T("paused_text")
+	case enforcer.Conflict:
+		return l.T("conflict"), l.T("conflict_text")
 	case enforcer.NoPermission:
 		return l.T("denied"), l.T("denied_text")
 	case enforcer.Unsupported:
@@ -131,7 +133,11 @@ func (s *State) PauseLabel() string {
 
 // CanRetry reports whether checking again right now makes sense to offer.
 func (s *State) CanRetry() bool {
-	return s.Status.State == enforcer.NoPermission || s.Status.State == enforcer.Failed
+	switch s.Status.State {
+	case enforcer.Conflict, enforcer.NoPermission, enforcer.Failed:
+		return true
+	}
+	return false
 }
 
 // AutostartHint explains an autostart entry that does not work ("" if all is well).

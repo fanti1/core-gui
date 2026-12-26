@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"slices"
 	"testing"
+	"time"
 
 	"coregui/internal/cpu"
 )
@@ -30,6 +31,7 @@ type fakeSystem struct {
 	limit cpu.Mask  // CPUs the OS really grants (0 = all)
 	onSet func(int) // runs after each affinity change
 
+	now         time.Time
 	scans, sets int
 	handles     int // open handles: must be 0 after every step
 }
@@ -37,6 +39,8 @@ type fakeSystem struct {
 func newFake() *fakeSystem {
 	return &fakeSystem{topo: cpu.NewTopology(0xFFFF, []cpu.Mask{0x3, 0xC, 0x30, 0xC0, 0x300, 0xC00, 0x3000, 0xC000}), procs: map[int]*fakeProc{}}
 }
+
+func (f *fakeSystem) clock() time.Time { return f.now }
 
 func (f *fakeSystem) Topology() (cpu.Topology, error) { return f.topo, f.topoErr }
 
@@ -106,7 +110,7 @@ func step(t *testing.T, e *Enforcer, f *fakeSystem, want State) Status {
 
 func TestOpenCloseReopen(t *testing.T) {
 	f := newFake()
-	e := New(f, cpu.Core0)
+	e := New(f, cpu.Core0, f.clock)
 	if s := step(t, e, f, Idle); s.Target != 0xFFFC || s.Excluded != 0b11 || len(s.PIDs) != 0 {
 		t.Errorf("idle must still tell the plan: %+v", s)
 	}
@@ -131,7 +135,7 @@ func TestTwoProcesses(t *testing.T) {
 	f := newFake()
 	f.procs[10] = &fakeProc{start: 1, mask: 0xFFFF}
 	f.procs[20] = &fakeProc{start: 2, mask: 0x00FF}
-	e := New(f, cpu.Core01)
+	e := New(f, cpu.Core01, f.clock)
 	if s := step(t, e, f, Verified); f.procs[10].mask != 0xFFF0 || f.procs[20].mask != 0xFFF0 || len(s.PIDs) != 2 {
 		t.Errorf("%+v", s)
 	}
@@ -147,7 +151,7 @@ func TestTwoProcesses(t *testing.T) {
 func TestReusedPID(t *testing.T) {
 	f := newFake()
 	f.procs[10] = &fakeProc{start: 1, mask: 0xFFFF}
-	e := New(f, cpu.Core0)
+	e := New(f, cpu.Core0, f.clock)
 	step(t, e, f, Verified)
 
 	// Another CS2 with the same PID is a new process.
@@ -187,7 +191,7 @@ func TestErrors(t *testing.T) {
 			p := &fakeProc{start: 1, mask: 0xFFFF}
 			f.procs[10] = p
 			c.setup(f, p)
-			e := New(f, cpu.Core0)
+			e := New(f, cpu.Core0, f.clock)
 			for range 2 {
 				if s := step(t, e, f, c.want); !errors.Is(s.Err, c.err) {
 					t.Errorf("error %v, want %v", s.Err, c.err)
@@ -209,7 +213,7 @@ func TestUnsupported(t *testing.T) {
 	f := newFake()
 	f.topo, f.topoErr = cpu.Topology{}, cpu.ErrTooMany
 	f.procs[10] = &fakeProc{start: 1, mask: 0}
-	e := New(f, cpu.Core0)
+	e := New(f, cpu.Core0, f.clock)
 	step(t, e, f, Unsupported)
 	if f.sets != 0 || f.scans != 0 {
 		t.Error("an unsupported machine must be left alone")
@@ -220,7 +224,7 @@ func TestUnsupported(t *testing.T) {
 func TestChangeMode(t *testing.T) {
 	f := newFake()
 	f.procs[10] = &fakeProc{start: 1, mask: 0xFFFF}
-	e := New(f, cpu.Core0)
+	e := New(f, cpu.Core0, f.clock)
 	var seen []Status
 	e.OnApplying = func(s Status) { seen = append(seen, s) }
 	step(t, e, f, Verified)
@@ -238,7 +242,7 @@ func TestChangeMode(t *testing.T) {
 func TestApplyingIsReportedOnce(t *testing.T) {
 	f := newFake()
 	f.procs[10] = &fakeProc{start: 1, mask: 0xFFFF, writeErr: fs.ErrPermission}
-	e := New(f, cpu.Core0)
+	e := New(f, cpu.Core0, f.clock)
 	n := 0
 	e.OnApplying = func(Status) { n++ }
 	for range 5 {
@@ -269,7 +273,7 @@ func TestStatusEqual(t *testing.T) {
 func TestPauseRestores(t *testing.T) {
 	f := newFake()
 	f.procs[10] = &fakeProc{start: 1, mask: 0x0FFF}
-	e := New(f, cpu.Core0)
+	e := New(f, cpu.Core0, f.clock)
 	step(t, e, f, Verified)
 	e.SetMode(cpu.Core01) // the original must survive a change of mode
 	step(t, e, f, Verified)
@@ -304,7 +308,7 @@ func TestRestoreOnlyItsOwnMask(t *testing.T) {
 	f.procs[20] = &fakeProc{start: 2, mask: 0xFFFC} // already right: never changed by CoreGUI
 	f.procs[30] = &fakeProc{start: 3, mask: 0xFFFF}
 	f.procs[40] = &fakeProc{start: 4, mask: 0xFFFF}
-	e := New(f, cpu.Core0)
+	e := New(f, cpu.Core0, f.clock)
 	step(t, e, f, Verified)
 	f.procs[10].mask = 0x00F0                       // changed by hand since then
 	f.procs[30] = &fakeProc{start: 9, mask: 0xFFFC} // another process with the same PID
@@ -316,5 +320,109 @@ func TestRestoreOnlyItsOwnMask(t *testing.T) {
 	}
 	if f.handles != 0 {
 		t.Errorf("%d handles left open", f.handles)
+	}
+}
+
+// B2: another program that keeps undoing the change is not fought forever.
+func TestConflict(t *testing.T) {
+	f := newFake()
+	p := &fakeProc{start: 1, mask: 0xFFFF}
+	f.procs[10] = p
+	e := New(f, cpu.Core0, f.clock)
+	poll := func(want State) {
+		t.Helper()
+		step(t, e, f, want)
+		f.now = f.now.Add(3 * time.Second)
+	}
+	undo := func() { p.mask = 0xFFFF } // what the other program does
+
+	poll(Verified)
+	undo()
+	poll(Verified) // first and second reversal: just fix it
+	undo()
+	poll(Verified)
+	undo()
+	sets := f.sets
+	poll(Conflict)
+	if f.sets != sets {
+		t.Error("the third reversal must start a pause, not another change")
+	}
+	for i := 0; i < 1200; i++ { // one hour against a stubborn program
+		undo()
+		poll(Conflict)
+	}
+	if n := f.sets - sets; n < 10 || n > 16 {
+		t.Errorf("%d attempts in one hour, want about 14 (30 s, 1, 2, 4 min, then every 5)", n)
+	}
+
+	// The other program gives up: the next attempt holds, and the conflict ends.
+	for i := 0; p.mask != 0xFFFC; i++ {
+		if i > 100 {
+			t.Fatal("never tried again")
+		}
+		poll(Conflict)
+	}
+	for range 19 { // still within a minute
+		poll(Conflict)
+	}
+	poll(Verified)
+	undo()
+	poll(Verified) // and it counts from zero again
+}
+
+func TestConflictEndsByHand(t *testing.T) {
+	f := newFake()
+	p := &fakeProc{start: 1, mask: 0xFFFF}
+	f.procs[10] = p
+	e := New(f, cpu.Core0, f.clock)
+	fight := func() {
+		for range 4 {
+			p.mask = 0xFFFF
+			e.Step()
+		}
+		step(t, e, f, Conflict)
+	}
+	fight()
+	e.Retry()
+	step(t, e, f, Verified)
+	fight()
+	e.SetMode(cpu.Core01)
+	step(t, e, f, Verified)
+	if p.mask != 0xFFF0 {
+		t.Errorf("%#x", p.mask)
+	}
+}
+
+// Changes now and then (Task Manager, a game update) are not a conflict.
+func TestRareReversalsAreFixed(t *testing.T) {
+	f := newFake()
+	p := &fakeProc{start: 1, mask: 0xFFFF}
+	f.procs[10] = p
+	e := New(f, cpu.Core0, f.clock)
+	for range 50 {
+		p.mask = 0xFFFF
+		step(t, e, f, Verified)
+		f.now = f.now.Add(40 * time.Second)
+	}
+}
+
+// B7: a Linux cpuset grants fewer CPUs than asked for. That is not an error, and the
+// change must not be repeated at every step.
+func TestCpuset(t *testing.T) {
+	f := newFake()
+	f.limit = 0x000F
+	f.procs[10] = &fakeProc{start: 1, mask: 0x000F}
+	e := New(f, cpu.Core0, f.clock)
+	for range 5 {
+		if s := step(t, e, f, Verified); s.Actual != 0x000C {
+			t.Fatalf("%+v", s)
+		}
+	}
+	if f.sets != 1 {
+		t.Errorf("%d changes, want 1", f.sets)
+	}
+	e.Restore()
+	if f.procs[10].mask != 0x000F {
+		t.Errorf("restored %#x", f.procs[10].mask)
 	}
 }

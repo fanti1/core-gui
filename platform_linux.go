@@ -130,7 +130,11 @@ func (p *process) SetAffinity(m cpu.Mask) error {
 	}
 	for _, tid := range tids {
 		// Threads may exit mid-loop; only a failure on the main thread is reported.
-		if err := unix.SchedSetaffinity(tid, &set); err != nil && tid == p.pid {
+		err := unix.SchedSetaffinity(tid, &set)
+		if errors.Is(err, unix.EINVAL) { // the process's cpuset has none of these CPUs
+			err = cpu.ErrNotEnough
+		}
+		if err != nil && tid == p.pid {
 			return gone(err)
 		}
 	}

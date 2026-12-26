@@ -56,7 +56,7 @@ func New(sys Platform, file, version string, refresh func()) *App {
 	if err != nil && file != "" {
 		a.state.Notice = &ui.Notice{Key: "load_failed", Err: err}
 	}
-	a.enf = enforcer.New(sys, s.Mode)
+	a.enf = enforcer.New(sys, s.Mode, time.Now)
 	if a.state.Settings.Legacy() {
 		a.state.Settings.Migrate(a.enf.Topology())
 		a.enf.SetMode(a.state.Settings.Mode)
@@ -196,5 +196,5 @@ func (a *App) TogglePause() {
 	})
 }
 
-// Retry checks CS2 right now.
-func (a *App) Retry() { a.do(func() {}) }
+// Retry checks CS2 right now, also during a conflict.
+func (a *App) Retry() { a.do(a.enf.Retry) }
