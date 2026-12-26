@@ -4,19 +4,25 @@
 // genicon generates the icon assets and the Windows resource, with no external tools:
 //
 //	assets/icon.png            256px icon (README)
-//	rsrc_windows_amd64.syso    Windows resource with the app icon and manifest
+//	rsrc_windows_amd64.syso    Windows resource with the app icon, manifest and version
 //	                           (picked up automatically by "go build")
 //
-// Usage: go generate (from the repository root).
+// Usage: go generate (from the repository root). The versioned .syso says 0.0.0; the
+// release build runs "go run ./tools/genicon -version 1.2.3" before compiling.
 package main
 
 import (
 	"bytes"
 	_ "embed"
 	"encoding/binary"
+	"flag"
+	"fmt"
 	"image"
 	"log"
 	"os"
+	"strconv"
+	"strings"
+	"unicode/utf16"
 
 	"coregui/internal/icon"
 )
@@ -27,16 +33,29 @@ var manifest []byte
 const (
 	rtIcon      = 3
 	rtGroupIcon = 14
+	rtVersion   = 16
 	rtManifest  = 24
 )
 
 func main() {
+	version := flag.String("version", "0.0.0", "version written to the Windows resource")
+	flag.Parse()
+	syso, png, err := generate(*version)
+	must(err)
+	must(os.MkdirAll("assets", 0o755))
+	must(os.WriteFile("assets/icon.png", png, 0o644))
+	must(os.WriteFile("rsrc_windows_amd64.syso", syso, 0o644))
+}
+
+func generate(version string) (syso, png []byte, err error) {
+	numbers, err := parseVersion(version)
+	if err != nil {
+		return nil, nil, err
+	}
 	var imgs []*image.RGBA
 	for _, s := range []int{16, 20, 24, 32, 40, 48, 64, 128, 256} {
 		imgs = append(imgs, icon.Draw(s, icon.Green))
 	}
-	must(os.MkdirAll("assets", 0o755))
-	must(os.WriteFile("assets/icon.png", icon.PNG(imgs[len(imgs)-1]), 0o644))
 
 	// Resources must be sorted by type, then ID.
 	var rs []resource
@@ -47,8 +66,87 @@ func main() {
 		rs = append(rs, resource{rtIcon, uint32(i + 1), d})
 	}
 	rs = append(rs, resource{rtGroupIcon, 1, icon.GroupIcon(imgs, data, 1)})
-	rs = append(rs, resource{rtManifest, 1, manifest})
-	must(os.WriteFile("rsrc_windows_amd64.syso", coff(resourceSection(rs)), 0o644))
+	rs = append(rs, resource{rtVersion, 1, versionInfo(version, numbers)})
+	full := fmt.Sprintf(`version="%d.%d.%d.%d"`, numbers[0], numbers[1], numbers[2], numbers[3])
+	rs = append(rs, resource{rtManifest, 1, bytes.Replace(manifest, []byte(`version="0.0.0.0"`), []byte(full), 1)})
+	return coff(resourceSection(rs)), icon.PNG(imgs[len(imgs)-1]), nil
+}
+
+// parseVersion turns "1.2.3" or "1.2.3-rc1" into the four numbers Windows uses.
+func parseVersion(s string) (n [4]uint16, err error) {
+	core, _, _ := strings.Cut(s, "-")
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 {
+		return n, fmt.Errorf("version %q is not like 1.2.3", s)
+	}
+	for i, p := range parts {
+		v, err := strconv.ParseUint(p, 10, 16)
+		if err != nil {
+			return n, fmt.Errorf("version %q is not like 1.2.3", s)
+		}
+		n[i] = uint16(v)
+	}
+	return n, nil
+}
+
+// versionInfo builds the VS_VERSIONINFO resource shown in the file's properties.
+func versionInfo(version string, n [4]uint16) []byte {
+	le := binary.LittleEndian
+	var fixed []byte
+	high, low := uint32(n[0])<<16|uint32(n[1]), uint32(n[2])<<16|uint32(n[3])
+	for _, v := range []uint32{
+		0xFEEF04BD, 0x00010000, // signature, structure version
+		high, low, high, low, // file and product version
+		0x3F, 0, // flags mask, flags
+		0x00040004, 1, 0, // VOS_NT_WINDOWS32, VFT_APP, subtype
+		0, 0, // date
+	} {
+		fixed = le.AppendUint32(fixed, v)
+	}
+	var table [][]byte
+	for _, kv := range [][2]string{
+		{"CompanyName", "fanti1"},
+		{"FileDescription", "CoreGUI"},
+		{"FileVersion", version},
+		{"InternalName", "coregui"},
+		{"LegalCopyright", "Copyright (C) 2026 fanti1. GPL-3.0-only."},
+		{"OriginalFilename", "coregui.exe"},
+		{"ProductName", "CoreGUI"},
+		{"ProductVersion", version},
+	} {
+		table = append(table, versionNode(kv[0], utf16z(kv[1]), true))
+	}
+	const english, unicode = 0x0409, 0x04B0
+	return versionNode("VS_VERSION_INFO", fixed, false,
+		versionNode("StringFileInfo", nil, true, versionNode("040904B0", nil, true, table...)),
+		versionNode("VarFileInfo", nil, true,
+			versionNode("Translation", le.AppendUint16(le.AppendUint16(nil, english), unicode), false)))
+}
+
+// versionNode encodes one block: length, value length, type, key, value, children, with
+// everything aligned to 4 bytes. The length of a text value is counted in characters.
+func versionNode(key string, value []byte, text bool, children ...[]byte) []byte {
+	le := binary.LittleEndian
+	pad := func(b []byte) []byte { return append(b, make([]byte, align4(len(b))-len(b))...) }
+	b := make([]byte, 6)
+	le.PutUint16(b[2:], uint16(len(value)))
+	if text {
+		le.PutUint16(b[2:], uint16(len(value)/2))
+		le.PutUint16(b[4:], 1)
+	}
+	b = append(pad(append(b, utf16z(key)...)), value...)
+	for _, c := range children {
+		b = append(pad(b), c...)
+	}
+	le.PutUint16(b, uint16(len(b)))
+	return b
+}
+
+func utf16z(s string) (b []byte) {
+	for _, u := range utf16.Encode([]rune(s + "\x00")) {
+		b = binary.LittleEndian.AppendUint16(b, u)
+	}
+	return b
 }
 
 type resource struct {

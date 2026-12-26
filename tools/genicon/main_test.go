@@ -34,8 +34,49 @@ func TestSysoStructure(t *testing.T) {
 	if len(res[rtManifest]) == 1 && !bytes.Contains(res[rtManifest][0], []byte(`level="asInvoker"`)) {
 		t.Error("the manifest must stay asInvoker")
 	}
-	if relocs := int(le.Uint16(b[52:])); relocs != len(res[rtIcon])+len(res[rtGroupIcon])+len(res[rtManifest])+len(res[16]) {
+	if len(res[rtVersion]) != 1 || !bytes.Contains(res[rtVersion][0], utf16z("ProductName")) {
+		t.Error("VERSIONINFO is missing")
+	}
+	if relocs := int(le.Uint16(b[52:])); relocs != 9+3 {
 		t.Errorf("%d relocations: every data entry needs exactly one", relocs)
+	}
+}
+
+// The versioned resource is a binary nobody can read in a review, so it must be exactly
+// what the generator in this repository makes.
+func TestSysoIsReproducible(t *testing.T) {
+	want, err := os.ReadFile(rootSyso)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := generate("0.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Error("rsrc_windows_amd64.syso is not what go generate makes: run it and commit the result")
+	}
+}
+
+func TestVersion(t *testing.T) {
+	syso, _, err := generate("12.34.56-rc1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixed := []byte{34, 0, 12, 0, 0, 0, 56, 0} // 12.34, 56.0 as two little-endian DWORDs
+	for name, want := range map[string][]byte{
+		"file version":     utf16z("12.34.56-rc1"),
+		"fixed version":    fixed,
+		"manifest version": []byte(`name="CoreGUI" version="12.34.56.0"`),
+	} {
+		if !bytes.Contains(syso, want) {
+			t.Errorf("%s not found", name)
+		}
+	}
+	for _, bad := range []string{"", "1", "1.2", "1.2.3.4", "1.2.x", "v1.2.3", "1.2.99999"} {
+		if _, err := parseVersion(bad); err == nil {
+			t.Errorf("version %q accepted", bad)
+		}
 	}
 }
 
