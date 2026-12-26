@@ -1,4 +1,4 @@
-# CI on every push / pull request; a GitHub Release when a version tag is pushed.
+# A GitHub Release when a version tag is pushed. Checks for every push are in ci.yml.
 #
 # To publish a release:
 #   git tag v1.0.0
@@ -7,13 +7,11 @@
 # The release gets coregui.exe (Windows), coregui-linux-amd64 and SHA256SUMS.txt,
 # built here from the tagged source, so anyone can check what they download.
 
-name: Build & Release
+name: Release
 
 on:
   push:
-    branches: [main]
     tags: ['v*']
-  pull_request:
 
 permissions:
   contents: write # needed to create the release
