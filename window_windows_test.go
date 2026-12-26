@@ -40,12 +40,15 @@ func (noCS2) Languages() []string                      { return []string{"en"} }
 func (noCS2) Autostart() autostart.State               { return autostart.Off }
 func (noCS2) SetAutostart(bool) error                  { return nil }
 
+var testWindows int
+
 // newTestWindow creates the real window, hidden, with a tray icon that is not shown.
 func newTestWindow(t *testing.T) *settingsWindow {
 	t.Helper()
 	runtime.LockOSThread()
 	old := appID
-	appID = "CoreGUI-" + t.Name()
+	testWindows++ // a window class can be registered only once
+	appID = fmt.Sprintf("CoreGUI-%s-%d", t.Name(), testWindows)
 	t.Cleanup(func() { appID = old })
 	a := app.New(noCS2{}, filepath.Join(t.TempDir(), "config"), "1.2.3", func() {})
 	w := &settingsWindow{app: a}
@@ -318,7 +321,7 @@ func TestNativeControls(t *testing.T) {
 
 // The whole window can be used with the keyboard.
 func TestKeys(t *testing.T) {
-	const tab, enter, escape, arrowRight = 0x09, 0x0D, 0x1B, 0x27
+	const tab, enter, escape, space, arrowRight = 0x09, 0x0D, 0x1B, 0x20, 0x27
 	w := newTestWindow(t)
 	startApp(w.app)
 	defer w.app.Close(5 * time.Second)
@@ -337,6 +340,11 @@ func TestKeys(t *testing.T) {
 		}
 		t.Fatalf("%s: nothing happened", what)
 	}
+	// The first key must already work: a screen reader has announced the focus.
+	w.key(space)
+	wait("Space", func(s *ui.State) bool { return s.Status.State == enforcer.Paused })
+	w.key(space)
+	wait("Space again", func(s *ui.State) bool { return s.Status.State != enforcer.Paused })
 	w.key(tab)
 	if w.focus != ui.OptionCore0 || !w.showFocus {
 		t.Fatalf("Tab went to %v", w.focus)

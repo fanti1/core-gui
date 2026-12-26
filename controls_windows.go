@@ -199,10 +199,7 @@ func (w *settingsWindow) key(vk uintptr) bool {
 			w.click(to)
 		}
 	case enter, space:
-		if !w.showFocus { // the first key only shows where the focus is
-			w.moveFocus(w.focus)
-			break
-		}
+		w.showFocus = true
 		if w.focus != ui.None {
 			w.click(w.focus)
 		}

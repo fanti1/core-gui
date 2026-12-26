@@ -173,7 +173,7 @@ func (a *App) SetMode(m cpu.Mode) {
 	a.do(func() {
 		a.state.Settings.Mode = m
 		a.enf.SetMode(m)
-		a.state.Status = a.enf.Preview()
+		a.setStatus(a.enf.Preview())
 		a.save()
 		a.publish()
 	})
@@ -236,8 +236,7 @@ func (a *App) Refresh() {
 func (a *App) TogglePause() {
 	a.do(func() {
 		a.enf.SetPaused(a.state.Status.State != enforcer.Paused)
-		a.state.Status = a.enf.Preview()
-		a.publish()
+		a.setStatus(a.enf.Preview())
 	})
 }
 

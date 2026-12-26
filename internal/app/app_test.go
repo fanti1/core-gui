@@ -308,12 +308,14 @@ func TestLogAndHint(t *testing.T) {
 		t.Error("the log must be off by default")
 	}
 	f.ToggleLog()
+	f.TogglePause()
+	f.TogglePause()
 	f.TrayHintShown()
 	if s := f.sync(); !s.Settings.Log || !s.Settings.TrayHint || len(s.Events) == 0 {
 		t.Errorf("%+v", s)
 	}
 	b, err := os.ReadFile(logFile)
-	if err != nil || !strings.Contains(string(b), "log file on: true") {
+	if err != nil || !strings.Contains(string(b), "log file on: true") || !strings.Contains(string(b), "paused, mode cpu0") {
 		t.Errorf("%q, %v", b, err)
 	}
 	f.Report("copy_failed", &os.PathError{Op: "open", Path: `C:\Users\someone`, Err: errors.New("busy")})
