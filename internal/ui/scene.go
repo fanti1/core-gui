@@ -14,9 +14,19 @@ func (r Rect) Contains(x, y int) bool {
 	return fx >= r.X0 && fx < r.X1 && fy >= r.Y0 && fy < r.Y1
 }
 
-// Shape is a filled rounded rectangle, with an outline when Line > 0.
+// Kind is the form of a shape.
+type Kind int
+
+const (
+	Fill   Kind = iota // rounded rectangle
+	Border             // rounded rectangle with an outline
+	Ring               // only the outline
+	Slash              // line from the bottom left to the top right corner
+)
+
 type Shape struct {
 	Rect
+	Kind         Kind
 	Radius, Line float64
 	Fill, Border canvas.Color
 }
@@ -57,42 +67,72 @@ type Text struct {
 	Align Align
 }
 
-// Area is a clickable region.
-type Area struct {
+// Role tells assistive technology what a control is.
+type Role int
+
+const (
+	Button Role = iota
+	Radio       // one of the "Remove from CS2" options
+	Switch
+)
+
+// Control is something the user can click or reach with the keyboard, in Tab order.
+type Control struct {
 	Rect
-	ID ID
+	ID       ID
+	Role     Role
+	Name     string // read aloud by screen readers
+	On       bool   // selected (Radio) or turned on (Switch)
+	Disabled bool
 }
 
 // Scene is a fully laid out page: shapes first, then the icon and the texts on top.
 type Scene struct {
-	W, H       int
-	Background canvas.Color
-	Shapes     []Shape
-	Texts      []Text
-	Areas      []Area
-	Icon       Rect
+	W, H     int
+	Theme    *Theme
+	Shapes   []Shape
+	Texts    []Text
+	Controls []Control
+	Icon     Rect
+	Summary  string // the content that is not a control, for screen readers
 
 	scale float64 // pixels per DIP
+	view  View
 }
 
-// At returns the area under a pixel (None if there is none).
+// At returns the control under a pixel (None if there is none).
 func (s *Scene) At(x, y int) ID {
-	for _, a := range s.Areas {
-		if a.Contains(x, y) {
-			return a.ID
+	for _, c := range s.Controls {
+		if !c.Disabled && c.Contains(x, y) {
+			return c.ID
 		}
 	}
 	return None
 }
 
+// Control returns the control with an ID, or nil.
+func (s *Scene) Control(id ID) *Control {
+	for i := range s.Controls {
+		if s.Controls[i].ID == id {
+			return &s.Controls[i]
+		}
+	}
+	return nil
+}
+
 // Draw paints the background and the shapes.
 func (s *Scene) Draw(c *canvas.Canvas) {
-	c.Fill(s.Background)
+	c.Fill(s.Theme.Bg)
 	for _, h := range s.Shapes {
-		if h.Line > 0 {
-			c.Border(h.X0, h.Y0, h.X1, h.Y1, h.Radius, h.Line, h.Border, h.Fill)
-		} else {
+		switch h.Kind {
+		case Fill:
 			c.RoundRect(h.X0, h.Y0, h.X1, h.Y1, h.Radius, h.Fill)
+		case Border:
+			c.Border(h.X0, h.Y0, h.X1, h.Y1, h.Radius, h.Line, h.Border, h.Fill)
+		case Ring:
+			c.Ring(h.X0, h.Y0, h.X1, h.Y1, h.Radius, h.Line, h.Border)
+		case Slash:
+			c.Line(h.X0, h.Y1, h.X1, h.Y0, h.Line, h.Border)
 		}
 	}
 }
@@ -103,22 +143,30 @@ func (s *Scene) px(x, y, w, h float64) Rect {
 	return Rect{r(x), r(y), r(x + w), r(y + h)}
 }
 
-func (s *Scene) shape(x0, y0, x1, y1, r float64, c canvas.Color) {
-	k := s.scale
-	s.Shapes = append(s.Shapes, Shape{Rect: Rect{x0 * k, y0 * k, x1 * k, y1 * k}, Radius: r * k, Fill: c})
+func (s *Scene) add(k Kind, x0, y0, x1, y1, r, line float64, border, fill canvas.Color) {
+	n := s.scale
+	s.Shapes = append(s.Shapes, Shape{Rect{x0 * n, y0 * n, x1 * n, y1 * n}, k, r * n, line * n, fill, border})
 }
 
-func (s *Scene) card(x0, y0, x1, y1, r float64, border, fill canvas.Color) {
-	k := s.scale
-	s.Shapes = append(s.Shapes, Shape{Rect: Rect{x0 * k, y0 * k, x1 * k, y1 * k}, Radius: r * k, Line: k, Fill: fill, Border: border})
+func (s *Scene) fill(x0, y0, x1, y1, r float64, c canvas.Color) {
+	s.add(Fill, x0, y0, x1, y1, r, 0, c, c)
 }
 
-func (s *Scene) circle(cx, cy, r float64, c canvas.Color) { s.shape(cx-r, cy-r, cx+r, cy+r, r, c) }
+func (s *Scene) border(x0, y0, x1, y1, r float64, border, fill canvas.Color) {
+	s.add(Border, x0, y0, x1, y1, r, 1, border, fill)
+}
+
+func (s *Scene) circle(cx, cy, r float64, c canvas.Color) { s.fill(cx-r, cy-r, cx+r, cy+r, r, c) }
 
 func (s *Scene) text(t string, x, y, w, h float64, f Font, c canvas.Color, a Align) {
 	s.Texts = append(s.Texts, Text{s.px(x, y, w, h), t, f, c, a})
 }
 
-func (s *Scene) area(x, y, w, h float64, id ID) {
-	s.Areas = append(s.Areas, Area{s.px(x, y, w, h), id})
+// control registers a control and draws the focus ring if it has the keyboard focus.
+func (s *Scene) control(x, y, w, h, radius float64, c Control) {
+	c.Rect = s.px(x, y, w, h)
+	s.Controls = append(s.Controls, c)
+	if s.view.Focus == c.ID {
+		s.add(Ring, x-3, y-3, x+w+3, y+h+3, radius+3, 2, s.Theme.Focus, s.Theme.Focus)
+	}
 }

@@ -7,6 +7,7 @@
 package app
 
 import (
+	"path/filepath"
 	"sync/atomic"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"coregui/internal/cpu"
 	"coregui/internal/enforcer"
 	"coregui/internal/i18n"
+	"coregui/internal/logfile"
 	"coregui/internal/ui"
 )
 
@@ -42,6 +44,7 @@ type App struct {
 	// Everything below belongs to Run.
 	state ui.State
 	enf   *enforcer.Enforcer
+	log   *logfile.Log
 }
 
 // New loads the settings and publishes the first snapshot. refresh is called, from
@@ -56,14 +59,23 @@ func New(sys Platform, file, version string, refresh func()) *App {
 	if err != nil && file != "" {
 		a.state.Notice = &ui.Notice{Key: "load_failed", Err: err}
 	}
+	a.log = logfile.New("", time.Now)
+	if file != "" {
+		a.log = logfile.New(filepath.Join(filepath.Dir(file), "coregui.log"), time.Now)
+	}
+	a.log.Enable(s.Log)
+	a.log.Printf("start, version %s", version)
+	a.logError("settings not read", err)
 	a.enf = enforcer.New(sys, s.Mode, time.Now)
 	if a.state.Settings.Legacy() {
-		a.state.Settings.Migrate(a.enf.Topology())
+		exact := a.state.Settings.Migrate(a.enf.Topology())
+		a.log.Printf("settings of 1.0.0 became mode %v, same CPUs: %v", a.state.Settings.Mode, exact)
 		a.enf.SetMode(a.state.Settings.Mode)
 		if a.enf.Topology().All() != 0 { // else try again next time
 			a.save()
 		}
 	}
+	a.log.Printf("CPUs %v, %d cores, mode %v", a.enf.Topology().All(), len(a.enf.Topology().Cores), a.state.Settings.Mode)
 	a.enf.OnApplying = a.setStatus
 	a.state.Lang = i18n.Resolve(a.state.Settings.Lang, sys.Languages())
 	a.state.Status = a.enf.Preview()
@@ -112,19 +124,30 @@ func (a *App) do(f func()) {
 
 func (a *App) publish() {
 	s := a.state
+	s.Events = a.log.Events()
 	a.snap.Store(&s)
 	a.refresh()
 }
 
 func (a *App) setStatus(s enforcer.Status) {
 	if !s.Equal(a.state.Status) {
+		a.log.Printf("%v, mode %v, target %v, actual %v, %d processes", s.State, s.Mode, s.Target, s.Actual, len(s.PIDs))
+		a.logError("cause", s.Err)
 		a.state.Status = s
 		a.publish()
 	}
 }
 
+// logError records an error without the paths in it, which contain the user's name.
+func (a *App) logError(what string, err error) {
+	if err != nil {
+		a.log.Printf("%s: %v", what, ui.Cause(err))
+	}
+}
+
 // notice shows why a request failed, or clears the previous failure of the same kind.
 func (a *App) notice(key string, err error) {
+	a.logError(key, err)
 	if err != nil {
 		a.state.Notice = &ui.Notice{Key: key, Err: err}
 	} else if n := a.state.Notice; n != nil && n.Key == key {
@@ -158,6 +181,28 @@ func (a *App) SetMode(m cpu.Mode) {
 
 func (a *App) ToggleCloseToTray() {
 	a.change(func(s *config.Settings) { s.CloseToTray = !s.CloseToTray })
+}
+
+// ToggleLog turns the local log file on or off.
+func (a *App) ToggleLog() {
+	a.change(func(s *config.Settings) {
+		s.Log = !s.Log
+		a.log.Enable(s.Log)
+		a.log.Printf("log file on: %v", s.Log)
+	})
+}
+
+// TrayHintShown remembers that the "still running" notice was shown, for good.
+func (a *App) TrayHintShown() {
+	a.change(func(s *config.Settings) { s.TrayHint = true })
+}
+
+// Report shows an error that happened outside this package, or clears it (nil).
+func (a *App) Report(key string, err error) {
+	a.do(func() {
+		a.notice(key, err)
+		a.publish()
+	})
 }
 
 // SetLanguage takes "auto" or a language code.

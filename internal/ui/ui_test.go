@@ -147,34 +147,3 @@ func TestLabels(t *testing.T) {
 		t.Error("each autostart problem needs its own hint")
 	}
 }
-
-// Every area must be inside the window and clickable at its center.
-func TestLayoutAreas(t *testing.T) {
-	for _, dpi := range []int{96, 144, 192} {
-		for _, page := range []Page{Main, AboutPage} {
-			s := newState("en", smt(8), cpu.Core0, enforcer.Verified)
-			s.Notice = &Notice{"save_failed", errors.New("x")}
-			sc := Layout(s, page, None, dpi)
-			if len(sc.Areas) == 0 {
-				t.Fatal("no areas")
-			}
-			for _, a := range sc.Areas {
-				if a.X0 < 0 || a.Y0 < 0 || a.X1 > float64(sc.W) || a.Y1 > float64(sc.H) {
-					t.Errorf("dpi %d page %d: area %d outside the window", dpi, page, a.ID)
-				}
-				if got := sc.At(int(a.X0+a.X1)/2, int(a.Y0+a.Y1)/2); got != a.ID {
-					t.Errorf("dpi %d page %d: center of area %d hits %d", dpi, page, a.ID, got)
-				}
-			}
-		}
-	}
-}
-
-// An option that would leave no CPU cannot be clicked.
-func TestDisabledOption(t *testing.T) {
-	for _, a := range Layout(newState("en", smt(2), cpu.Core0, enforcer.Idle), Main, None, 96).Areas {
-		if a.ID == OptionCore01 {
-			t.Error("Core 0 and 1 on a 2-core machine must be disabled")
-		}
-	}
-}

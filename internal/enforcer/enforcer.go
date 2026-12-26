@@ -68,6 +68,11 @@ const (
 	NumStates
 )
 
+var stateNames = [NumStates]string{"idle", "applying", "verified", "paused", "conflict", "no permission", "unsupported", "failed"}
+
+// String names a state for logs and diagnostics. The interface has its own texts.
+func (s State) String() string { return stateNames[s] }
+
 // Status is one immutable result. It carries the mode it was computed for, so texts
 // never mix a new choice with an old result.
 type Status struct {

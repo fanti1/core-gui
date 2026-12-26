@@ -298,3 +298,30 @@ func TestPauseAndExitRestore(t *testing.T) {
 		t.Errorf("exit left %#x", sys.mask)
 	}
 }
+
+func TestLogAndHint(t *testing.T) {
+	f := start(t, &fakePlatform{}, "")
+	logFile := filepath.Join(filepath.Dir(f.file), "coregui.log")
+	f.SetMode(cpu.CPU0)
+	f.sync()
+	if _, err := os.Stat(logFile); err == nil {
+		t.Error("the log must be off by default")
+	}
+	f.ToggleLog()
+	f.TrayHintShown()
+	if s := f.sync(); !s.Settings.Log || !s.Settings.TrayHint || len(s.Events) == 0 {
+		t.Errorf("%+v", s)
+	}
+	b, err := os.ReadFile(logFile)
+	if err != nil || !strings.Contains(string(b), "log file on: true") {
+		t.Errorf("%q, %v", b, err)
+	}
+	f.Report("copy_failed", &os.PathError{Op: "open", Path: `C:\Users\someone`, Err: errors.New("busy")})
+	s := f.sync()
+	if s.Notice == nil || strings.Contains(strings.Join(s.Events, "\n"), "someone") {
+		t.Errorf("%+v", s)
+	}
+	if f.Report("copy_failed", nil); f.sync().Notice != nil {
+		t.Error("the notice must go away once it works")
+	}
+}

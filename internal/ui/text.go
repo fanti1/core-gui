@@ -40,6 +40,7 @@ type State struct {
 	Lang      *i18n.Language
 	Version   string
 	Notice    *Notice
+	Events    []string // the latest log entries, for the diagnostics
 }
 
 // StatusLines returns the title of the current state and its explanation.
