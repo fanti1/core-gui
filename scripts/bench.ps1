@@ -84,6 +84,7 @@ try {
     $results = @(Measure-Phase $app 'Idle (no CS2)')
 
     $fake = Start-Process "$tmp\cs2.exe" -PassThru -WindowStyle Hidden
+    Start-Sleep -Seconds 5   # found and changed: from here on it only verifies
     $results += Measure-Phase $app 'Active (CS2 open)'
     $fake.Refresh()
 
