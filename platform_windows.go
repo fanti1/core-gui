@@ -8,9 +8,13 @@ import (
 	"strings"
 	"unsafe"
 
+	"coregui/internal/cpu"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
+
+// system implements enforcer.System.
+type system struct{}
 
 // Minimal handle rights. No PROCESS_VM_READ / PROCESS_VM_WRITE / PROCESS_VM_OPERATION:
 // with this handle Windows itself refuses any access to CS2's memory.
@@ -22,8 +26,8 @@ var (
 	procGetProcessAffinityMask = kernel32.NewProc("GetProcessAffinityMask")
 )
 
-// findCS2 walks the process list (names and PIDs only) and returns the PIDs of cs2.exe.
-func findCS2() []int {
+// Find walks the process list (names and PIDs only) and returns the PIDs of cs2.exe.
+func (system) Find() []int {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return nil
@@ -41,8 +45,8 @@ func findCS2() []int {
 	return pids
 }
 
-// isCS2 cheaply checks that pid is still a running cs2.exe (no process list scan).
-func isCS2(pid int) bool {
+// IsCS2 cheaply checks that pid is still a running cs2.exe (no process list scan).
+func (system) IsCS2(pid int) bool {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
 		return false
@@ -61,7 +65,7 @@ func isCS2(pid int) bool {
 	return strings.EqualFold(path[strings.LastIndexAny(path, `\/`)+1:], "cs2.exe")
 }
 
-func setAffinity(pid int, mask uint64) error {
+func (system) SetAffinity(pid int, mask cpu.Mask) error {
 	h, err := windows.OpenProcess(affinityRights, false, uint32(pid))
 	if err != nil {
 		return err
@@ -73,7 +77,7 @@ func setAffinity(pid int, mask uint64) error {
 	return nil
 }
 
-func getAffinity(pid int) (uint64, error) {
+func (system) Affinity(pid int) (cpu.Mask, error) {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
 		return 0, err
@@ -83,33 +87,30 @@ func getAffinity(pid int) (uint64, error) {
 	return proc, err
 }
 
-// systemMask returns every logical CPU Windows makes available to processes.
-func systemMask() (uint64, error) {
+// All returns every logical CPU Windows makes available to processes.
+func (system) All() (cpu.Mask, error) {
 	_, sys, err := affinityMasks(windows.CurrentProcess())
 	return sys, err
 }
 
-func affinityMasks(h windows.Handle) (proc, sys uint64, err error) {
+func affinityMasks(h windows.Handle) (proc, sys cpu.Mask, err error) {
 	var p, s uintptr
 	if r, _, e := procGetProcessAffinityMask.Call(uintptr(h),
 		uintptr(unsafe.Pointer(&p)), uintptr(unsafe.Pointer(&s))); r == 0 {
 		return 0, 0, e
 	}
-	return uint64(p), uint64(s), nil
+	return cpu.Mask(p), cpu.Mask(s), nil
 }
 
 // acquireSingleInstance holds a named mutex for the lifetime of the app.
 func acquireSingleInstance() bool {
-	name, _ := windows.UTF16PtrFromString(`Local\CoreGUI`)
+	name, _ := windows.UTF16PtrFromString(`Local\` + appID)
 	_, err := windows.CreateMutex(nil, false, name)
 	return err != windows.ERROR_ALREADY_EXISTS
 }
 
 // Autostart: HKCU\...\Run value (per user, no admin needed).
-const (
-	runKey   = `Software\Microsoft\Windows\CurrentVersion\Run`
-	runValue = "CoreGUI"
-)
+const runKey = `Software\Microsoft\Windows\CurrentVersion\Run`
 
 func autostartEnabled() bool {
 	k, err := registry.OpenKey(registry.CURRENT_USER, runKey, registry.QUERY_VALUE)
@@ -117,7 +118,7 @@ func autostartEnabled() bool {
 		return false
 	}
 	defer k.Close()
-	_, _, err = k.GetStringValue(runValue)
+	_, _, err = k.GetStringValue(appID)
 	return err == nil
 }
 
@@ -128,13 +129,13 @@ func setAutostart(on bool) error {
 	}
 	defer k.Close()
 	if !on {
-		return k.DeleteValue(runValue)
+		return k.DeleteValue(appID)
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	return k.SetStringValue(runValue, `"`+exe+`" `+minimizedArg)
+	return k.SetStringValue(appID, `"`+exe+`" `+minimizedArg)
 }
 
 // systemLanguages returns the user's preferred UI languages, e.g. ["pt-BR", "en-US"].

@@ -10,11 +10,15 @@ import (
 	"strconv"
 	"strings"
 
+	"coregui/internal/cpu"
 	"golang.org/x/sys/unix"
 )
 
-// findCS2 reads only /proc/<pid>/comm (the process name). Never /proc/<pid>/mem.
-func findCS2() []int {
+// system implements enforcer.System.
+type system struct{}
+
+// Find reads only /proc/<pid>/comm (the process name). Never /proc/<pid>/mem.
+func (system) Find() []int {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil
@@ -33,8 +37,8 @@ func findCS2() []int {
 	return pids
 }
 
-// isCS2 cheaply checks that pid is still a running cs2 process (no /proc scan).
-func isCS2(pid int) bool {
+// IsCS2 cheaply checks that pid is still a running cs2 process (no /proc scan).
+func (system) IsCS2(pid int) bool {
 	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
 	return err == nil && strings.TrimSpace(string(b)) == "cs2"
 }
@@ -55,7 +59,7 @@ func threads(pid int) []int {
 	return tids
 }
 
-func setAffinity(pid int, mask uint64) error {
+func (system) SetAffinity(pid int, mask cpu.Mask) error {
 	var set unix.CPUSet
 	for i := 0; i < 64; i++ {
 		if mask&(1<<i) != 0 {
@@ -72,10 +76,10 @@ func setAffinity(pid int, mask uint64) error {
 	return mainErr
 }
 
-// getAffinity returns the UNION of all thread masks: if any thread is outside
+// Affinity returns the UNION of all thread masks: if any thread is outside
 // the target, the result differs and the loop re-applies.
-func getAffinity(pid int) (uint64, error) {
-	var union uint64
+func (system) Affinity(pid int) (cpu.Mask, error) {
+	var union cpu.Mask
 	for _, tid := range threads(pid) {
 		var set unix.CPUSet
 		if err := unix.SchedGetaffinity(tid, &set); err != nil {
@@ -89,10 +93,10 @@ func getAffinity(pid int) (uint64, error) {
 	return union, nil
 }
 
-// systemMask returns the online CPUs, falling back to this app's own affinity.
-func systemMask() (uint64, error) {
+// All returns the online CPUs, falling back to this app's own affinity.
+func (system) All() (cpu.Mask, error) {
 	if b, err := os.ReadFile("/sys/devices/system/cpu/online"); err == nil {
-		if m, err := parseCPUs(string(b)); err == nil {
+		if m, err := cpu.ParseList(string(b)); err == nil {
 			return m, nil
 		}
 	}
@@ -103,8 +107,8 @@ func systemMask() (uint64, error) {
 	return toMask(&set), nil
 }
 
-func toMask(set *unix.CPUSet) uint64 {
-	var m uint64
+func toMask(set *unix.CPUSet) cpu.Mask {
+	var m cpu.Mask
 	for i := 0; i < 64; i++ {
 		if set.IsSet(i) {
 			m |= 1 << i

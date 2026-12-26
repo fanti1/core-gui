@@ -7,22 +7,7 @@
 // process memory: it only finds the process by name and asks the OS to change and
 // report its CPU affinity.
 //
-// Technical details: docs/TECHNICAL.md.
-//
-// Layout:
-//
-//	main.go            entry point
-//	window_windows.go  settings window (native Win32, no GUI framework)
-//	tray_windows.go    native Windows tray icon and menu
-//	tray_linux.go      Linux tray icon and menu (fyne.io/systray; no window)
-//	ui.go              status texts shared by tray and window
-//	i18n.go            built-in translations
-//	enforcer.go        detection loop: compute target mask, apply, verify
-//	cpuset.go          CPU mask helpers (pure, tested)
-//	config.go          persisted settings
-//	platform_*.go      OS-specific: process list, affinity, single instance, autostart
-//	internal/icon      icon drawing and ICO/DIB encoding
-//	tools/genicon      generates assets/icon.png and the Windows .syso resource
+// Technical details and code layout: docs/TECHNICAL.md.
 package main
 
 //go:generate go run ./tools/genicon
@@ -32,13 +17,17 @@ import (
 	"slices"
 )
 
-const (
-	appName      = "CoreGUI"
-	minimizedArg = "--minimized" // used by autostart: start in the tray, window hidden
-)
+// minimizedArg is used by autostart: start in the tray, window hidden.
+const minimizedArg = "--minimized"
 
-// appVersion is set by the release build: -ldflags "-X main.appVersion=1.2.3".
-var appVersion = "dev"
+var (
+	// appVersion is set by the release build: -ldflags "-X main.appVersion=1.2.3".
+	appVersion = "dev"
+
+	// appID names the single-instance lock, the window class and the autostart entry.
+	// The benchmark builds with another one, to run beside an installed copy.
+	appID = "CoreGUI"
+)
 
 func main() {
 	if !acquireSingleInstance() {

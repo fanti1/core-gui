@@ -11,6 +11,8 @@ import (
 	"image/color"
 	"unsafe"
 
+	"coregui/internal/cpu"
+	"coregui/internal/enforcer"
 	"coregui/internal/icon"
 	"golang.org/x/sys/windows"
 )
@@ -74,8 +76,7 @@ type notifyIconData struct {
 }
 
 type trayIcon struct {
-	icons          map[state]uintptr
-	shown          state
+	icons          map[enforcer.State]uintptr
 	taskbarCreated uintptr // message Explorer broadcasts after restarting
 }
 
@@ -84,8 +85,8 @@ var tray trayIcon
 // init creates one HICON per state at the exact small-icon size (crisp at any DPI).
 func (t *trayIcon) init() {
 	size := int(call(pGetSystemMetrics, 49)) // SM_CXSMICON
-	t.icons = map[state]uintptr{}
-	for st, c := range map[state]color.RGBA{stateIdle: icon.Gray, stateOK: icon.Green, stateError: icon.Red} {
+	t.icons = map[enforcer.State]uintptr{}
+	for st, c := range map[enforcer.State]color.RGBA{enforcer.Idle: icon.Gray, enforcer.OK: icon.Green, enforcer.Error: icon.Red} {
 		bits := icon.ImageData(icon.Draw(size, c)) // DIB = icon resource format
 		t.icons[st] = call(pCreateIconFromResourceEx, uintptr(unsafe.Pointer(&bits[0])), uintptr(len(bits)),
 			1 /*fIcon*/, 0x00030000 /*version*/, uintptr(size), uintptr(size), 0)
@@ -94,15 +95,14 @@ func (t *trayIcon) init() {
 }
 
 func (t *trayIcon) data(flags uint32) *notifyIconData {
-	s := currentStatus()
-	d := &notifyIconData{hwnd: win.hwnd, id: 1, flags: flags, callback: wmTray, icon: t.icons[s.state]}
+	s := uiState()
+	d := &notifyIconData{hwnd: win.hwnd, id: 1, flags: flags, callback: wmTray, icon: t.icons[s.Status.State]}
 	d.size = uint32(unsafe.Sizeof(*d))
-	tip, _ := windows.UTF16FromString(tooltip(s))
+	tip, _ := windows.UTF16FromString(s.Tooltip())
 	if len(tip) > len(d.tip) {
 		tip = append(tip[:len(d.tip)-1], 0)
 	}
 	copy(d.tip[:], tip)
-	t.shown = s.state
 	return d
 }
 
@@ -128,22 +128,20 @@ func (t *trayIcon) menu() {
 		}
 		return 0
 	}
-	s := currentStatus()
-	main, detail := statusLines(s)
-	if detail == "" {
-		detail = plannedSummary()
-	}
+	s := uiState()
+	T := s.Lang.T
+	main, detail := s.StatusLines()
 	add(mfString, cmdOpen, T("open"))
 	call(pSetMenuDefaultItem, m, cmdOpen, 0) // bold, like most tray apps
 	add(mfSeparator, 0, "")
 	add(mfString|mfGrayed, 0, main)
 	add(mfString|mfGrayed, 0, detail)
 	add(mfSeparator, 0, "")
-	add(mfString|check(exclude.Load() == excludeCore0), cmdCore0, T("remove0"))
-	add(mfString|check(exclude.Load() == excludeCore01), cmdCore01, T("remove01"))
+	add(mfString|check(s.Settings.Exclude == cpu.ExcludeCore0), cmdCore0, T("remove0"))
+	add(mfString|check(s.Settings.Exclude == cpu.ExcludeCore01), cmdCore01, T("remove01"))
 	add(mfSeparator, 0, "")
-	add(mfString|check(autostartEnabled()), cmdAutostart, T("autostart"))
-	add(mfString|check(closeToTray.Load()), cmdCloseToTray, T("close_tray"))
+	add(mfString|check(s.Autostart), cmdAutostart, T("autostart"))
+	add(mfString|check(s.Settings.CloseToTray), cmdCloseToTray, T("close_tray"))
 	add(mfSeparator, 0, "")
 	add(mfString, cmdExit, T("exit"))
 
@@ -158,13 +156,13 @@ func (t *trayIcon) menu() {
 	case cmdOpen:
 		win.show()
 	case cmdCore0:
-		go setExclude(excludeCore0)
+		go setExclude(cpu.ExcludeCore0)
 	case cmdCore01:
-		go setExclude(excludeCore01)
+		go setExclude(cpu.ExcludeCore01)
 	case cmdAutostart:
-		go toggleAutostart(!autostartEnabled())
+		go toggleAutostart(!s.Autostart)
 	case cmdCloseToTray:
-		go setCloseToTray(!closeToTray.Load())
+		go toggleCloseToTray()
 	case cmdExit:
 		quit()
 	}

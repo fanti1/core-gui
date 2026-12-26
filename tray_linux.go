@@ -11,6 +11,9 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"coregui/internal/cpu"
+	"coregui/internal/enforcer"
+	"coregui/internal/i18n"
 	"fyne.io/systray"
 )
 
@@ -19,7 +22,7 @@ var trayUI atomic.Pointer[tray]
 type tray struct {
 	mu                 sync.Mutex
 	icons              iconSet
-	lastIcon           state
+	lastIcon           enforcer.State
 	status, detail     *systray.MenuItem
 	rm0, rm01          *systray.MenuItem
 	autostart, exit    *systray.MenuItem
@@ -53,8 +56,8 @@ func onReady() {
 	t.autostart = systray.AddMenuItemCheckbox("", "", false)
 	t.langMenu = systray.AddMenuItem("", "")
 	t.langAuto = t.langMenu.AddSubMenuItemCheckbox("", "", false)
-	for _, l := range languages {
-		t.langItems = append(t.langItems, t.langMenu.AddSubMenuItemCheckbox(l.name, "", false))
+	for _, l := range i18n.All {
+		t.langItems = append(t.langItems, t.langMenu.AddSubMenuItemCheckbox(l.Name, "", false))
 	}
 	systray.AddSeparator()
 	t.exit = systray.AddMenuItem("", "")
@@ -62,18 +65,19 @@ func onReady() {
 	trayUI.Store(t)
 	t.refresh()
 
-	onClick(t.rm0, func() { setExclude(excludeCore0) })
-	onClick(t.rm01, func() { setExclude(excludeCore01) })
+	onClick(t.rm0, func() { setExclude(cpu.ExcludeCore0) })
+	onClick(t.rm01, func() { setExclude(cpu.ExcludeCore01) })
 	onClick(t.autostart, func() { toggleAutostart(!autostartEnabled()) })
-	onClick(t.langAuto, func() { setLanguage("auto") })
+	onClick(t.langAuto, func() { setLanguage(i18n.Auto) })
 	for i, item := range t.langItems {
-		code := languages[i].code
+		code := i18n.All[i].Code
 		onClick(item, func() { setLanguage(code) })
 	}
 	onClick(t.exit, systray.Quit)
 
 	go run()
 }
+
 func onClick(item *systray.MenuItem, f func()) {
 	if item == nil {
 		return
@@ -90,30 +94,28 @@ func (t *tray) refresh() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	s := currentStatus()
-	if s.state != t.lastIcon {
-		systray.SetIcon(map[state][]byte{stateIdle: t.icons.idle, stateOK: t.icons.ok, stateError: t.icons.err}[s.state])
-		t.lastIcon = s.state
+	s := uiState()
+	T := s.Lang.T
+	if st := s.Status.State; st != t.lastIcon {
+		systray.SetIcon(map[enforcer.State][]byte{enforcer.Idle: t.icons.idle, enforcer.OK: t.icons.ok, enforcer.Error: t.icons.err}[st])
+		t.lastIcon = st
 	}
-	systray.SetTooltip(tooltip(s))
+	systray.SetTooltip(s.Tooltip())
 
-	main, detail := statusLines(s)
-	if detail == "" {
-		detail = plannedSummary()
-	}
+	main, detail := s.StatusLines()
 	t.status.SetTitle(main)
 	t.detail.SetTitle(detail)
 	t.rm0.SetTitle(T("remove0"))
-	setChecked(t.rm0, exclude.Load() == excludeCore0)
+	setChecked(t.rm0, s.Settings.Exclude == cpu.ExcludeCore0)
 	t.rm01.SetTitle(T("remove01"))
-	setChecked(t.rm01, exclude.Load() == excludeCore01)
+	setChecked(t.rm01, s.Settings.Exclude == cpu.ExcludeCore01)
 	t.autostart.SetTitle(T("autostart"))
-	setChecked(t.autostart, autostartEnabled())
+	setChecked(t.autostart, s.Autostart)
 	t.langMenu.SetTitle(T("language"))
 	t.langAuto.SetTitle(T("auto"))
-	setChecked(t.langAuto, languageSetting() == "auto")
+	setChecked(t.langAuto, s.Settings.Lang == i18n.Auto)
 	for i, item := range t.langItems {
-		setChecked(item, languageSetting() == languages[i].code)
+		setChecked(item, s.Settings.Lang == i18n.All[i].Code)
 	}
 	t.exit.SetTitle(T("exit"))
 }

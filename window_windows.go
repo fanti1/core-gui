@@ -10,16 +10,16 @@ package main
 // Everything runs on the thread that called runUI; other goroutines only PostMessage.
 
 import (
-	"math/bits"
 	"runtime"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
 
 	"coregui/internal/canvas"
+	"coregui/internal/cpu"
+	"coregui/internal/i18n"
+	"coregui/internal/ui"
 	"golang.org/x/sys/windows"
 )
 
@@ -72,10 +72,7 @@ var (
 )
 
 const (
-	windowClass = "CoreGUIWindow"
-	creditName  = "fanti1"
-	creditURL   = "https://github.com/fanti1"
-	windowWidth = 380 // DIP
+	creditURL = "https://github.com/fanti1"
 
 	wmPaint       = 0x000F
 	wmClose       = 0x0010
@@ -96,44 +93,6 @@ const (
 	dtNoPrefix = 0x800
 	dtEllipsis = 0x8000
 	dtLine     = dtSingle | dtVCenter | dtNoPrefix | dtEllipsis
-)
-
-// Clickable areas.
-const (
-	hitNone = iota
-	hitCore0
-	hitCore01
-	hitAutostart
-	hitCloseToTray
-	hitLanguage
-	hitAbout
-	hitBack
-	hitLink
-)
-
-const (
-	pageMain = iota
-	pageAbout
-)
-
-// Dark palette.
-var (
-	cBg        = canvas.Hex(0x121417)
-	cCard      = canvas.Hex(0x1a1e25)
-	cBorder    = canvas.Hex(0x272c35)
-	cHover     = canvas.Hex(0x232933)
-	cText      = canvas.Hex(0xe8eaed)
-	cMuted     = canvas.Hex(0x939aa5)
-	cAccent    = canvas.Hex(0x2ed573)
-	cAccentDim = canvas.Hex(0x1c4430)
-	cPlanned   = canvas.Hex(0x1b2d24)
-	cRed       = canvas.Hex(0xff5c5c)
-	cRedDim    = canvas.Hex(0x41212a)
-	cIdle      = canvas.Hex(0x6b7280)
-	cTrackOff  = canvas.Hex(0x3a404a)
-	cKnob      = canvas.Hex(0xf1f3f5)
-	cSegBg     = canvas.Hex(0x14171c)
-	cOnAccent  = canvas.Hex(0x0b0d10)
 )
 
 type winRect struct{ left, top, right, bottom int32 }
@@ -173,36 +132,20 @@ type bitmapInfoHeader struct {
 	clrUsed, clrImportant  uint32
 }
 
-type textOp struct {
-	s     string
-	r     winRect
-	font  uintptr
-	color canvas.Color
-	flags uintptr
-}
-
-type hitArea struct {
-	r  winRect
-	id int
-}
-
 // settingsWindow holds the window state. Only the UI thread touches it.
 type settingsWindow struct {
 	hwnd, inst         uintptr
 	dpi                int
-	fTitle, fBody      uintptr
-	fBold, fSmall      uintptr
-	fSection, fCell    uintptr
+	fonts              [ui.NumFonts]uintptr
 	iconBig, iconSmall uintptr
 	iconHeader         uintptr
 	cursorHand         uintptr
 	memDC, dib, oldBmp uintptr
 	cv                 canvas.Canvas
-	texts              []textOp
-	hits               []hitArea
-	hover, pressed     int
+	scene              *ui.Scene
+	hover, pressed     ui.ID
 	tracking           bool
-	page               int
+	page               ui.Page
 }
 
 var (
@@ -275,7 +218,7 @@ func refreshUI() {
 
 // showExistingInstance asks an already running instance to show its window.
 func showExistingInstance() {
-	if h := call(pFindWindowW, utf16(windowClass), 0); h != 0 {
+	if h := call(pFindWindowW, utf16(appID+"Window"), 0); h != 0 {
 		call(pAllowSetForegroundWindow, 0xFFFFFFFF) // ASFW_ANY
 		call(pPostMessageW, h, wmShow, 0, 0)
 	}
@@ -297,8 +240,7 @@ func enableDarkMenus() {
 	}
 }
 
-func (w *settingsWindow) px(v float64) int32   { return int32(v*float64(w.dpi)/96 + 0.5) }
-func (w *settingsWindow) pf(v float64) float64 { return v * float64(w.dpi) / 96 }
+func (w *settingsWindow) px(v float64) int32 { return int32(v*float64(w.dpi)/96 + 0.5) }
 
 func (w *settingsWindow) font(sizePx float64, weight int) uintptr {
 	return call(pCreateFontW, uintptr(-w.px(sizePx)), 0, 0, 0, uintptr(weight),
@@ -311,12 +253,9 @@ func (w *settingsWindow) create() {
 	if pGetDpiForSystem.Find() == nil {
 		w.dpi = int(call(pGetDpiForSystem))
 	}
-	w.fTitle = w.font(20, 600)
-	w.fBody = w.font(13, 400)
-	w.fBold = w.font(13.5, 600)
-	w.fSmall = w.font(11.5, 400)
-	w.fSection = w.font(11, 700)
-	w.fCell = w.font(10.5, 600)
+	for i, f := range ui.Fonts {
+		w.fonts[i] = w.font(f.Size, f.Weight)
+	}
 	w.cursorHand = call(pLoadCursorW, 0, 32649) // IDC_HAND
 
 	w.iconBig = call(pLoadImageW, w.inst, 1, 1 /*IMAGE_ICON*/, call(pGetSystemMetrics, 11), call(pGetSystemMetrics, 12), 0)
@@ -329,19 +268,20 @@ func (w *settingsWindow) create() {
 		icon:       w.iconBig,
 		iconSm:     w.iconSmall,
 		cursor:     call(pLoadCursorW, 0, 32512 /*IDC_ARROW*/),
-		background: call(pCreateSolidBrush, colorRef(cBg)),
-		className:  wstr(windowClass),
+		background: call(pCreateSolidBrush, colorRef(ui.Background)),
+		className:  wstr(appID + "Window"),
 	}
 	wc.size = uint32(unsafe.Sizeof(wc))
 	call(pRegisterClassExW, uintptr(unsafe.Pointer(&wc)))
 
 	const style = 0x00C00000 | 0x00080000 | 0x00020000 // WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
-	r := winRect{0, 0, w.px(windowWidth), w.px(mainHeight())}
+	all, _ := system{}.All()
+	r := winRect{0, 0, w.px(ui.Width), w.px(ui.Height(all))}
 	call(pAdjustWindowRectEx, uintptr(unsafe.Pointer(&r)), style, 0, 0)
 	ww, wh := r.right-r.left, r.bottom-r.top
 	x := (int32(call(pGetSystemMetrics, 0)) - ww) / 2
 	y := (int32(call(pGetSystemMetrics, 1)) - wh) / 2
-	w.hwnd = call(pCreateWindowExW, 0, utf16(windowClass), utf16(appName), style,
+	w.hwnd = call(pCreateWindowExW, 0, utf16(appID+"Window"), utf16(ui.AppName), style,
 		uintptr(x), uintptr(y), uintptr(ww), uintptr(wh), 0, 0, w.inst, 0)
 	call(pSendMessageW, w.hwnd, wmSetIcon, 1, w.iconBig)
 	call(pSendMessageW, w.hwnd, wmSetIcon, 0, w.iconSmall)
@@ -360,59 +300,7 @@ func (w *settingsWindow) show() {
 
 func (w *settingsWindow) invalidate() { call(pInvalidateRect, w.hwnd, 0, 0) }
 
-// ---------------------------------------------------------------- layout & drawing
-
-// cpuList returns the logical CPUs of the system in order (nil if unknown).
-func cpuList() []int {
-	all, err := systemMask()
-	if err != nil {
-		return nil
-	}
-	var cpus []int
-	for m := all; m != 0; m &= m - 1 {
-		cpus = append(cpus, bits.TrailingZeros64(m))
-	}
-	return cpus
-}
-
-const gridCols = 16
-
-func statusCardHeight() float64 {
-	rows := (len(cpuList()) + gridCols - 1) / gridCols
-	return 64 + float64(rows)*26 + 24
-}
-
-// mainHeight is the client height of the window in DIP.
-func mainHeight() float64 { return 68 + statusCardHeight() + 14 + 58 + 16 + 22 + 132 + 14 + 18 + 14 }
-
-func (w *settingsWindow) rect(x, y, wd, h float64) winRect {
-	return winRect{w.px(x), w.px(y), w.px(x + wd), w.px(y + h)}
-}
-
-func (w *settingsWindow) shape(x0, y0, x1, y1, r float64, c canvas.Color) {
-	w.cv.RoundRect(w.pf(x0), w.pf(y0), w.pf(x1), w.pf(y1), w.pf(r), c)
-}
-
-func (w *settingsWindow) card(x0, y0, x1, y1, r float64, border, fill canvas.Color) {
-	w.cv.Border(w.pf(x0), w.pf(y0), w.pf(x1), w.pf(y1), w.pf(r), w.pf(1), border, fill)
-}
-
-func (w *settingsWindow) text(s string, x, y, wd, h float64, font uintptr, c canvas.Color, flags uintptr) {
-	w.texts = append(w.texts, textOp{s, w.rect(x, y, wd, h), font, c, flags})
-}
-
-func (w *settingsWindow) hit(x, y, wd, h float64, id int) {
-	w.hits = append(w.hits, hitArea{w.rect(x, y, wd, h), id})
-}
-
-func (w *settingsWindow) hitAt(x, y int32) int {
-	for _, h := range w.hits {
-		if x >= h.r.left && x < h.r.right && y >= h.r.top && y < h.r.bottom {
-			return h.id
-		}
-	}
-	return hitNone
-}
+// ---------------------------------------------------------------- drawing
 
 // ensureBuffer (re)creates the off-screen DIB section matching the client size.
 func (w *settingsWindow) ensureBuffer(hdc uintptr, width, height int) {
@@ -446,197 +334,55 @@ func (w *settingsWindow) paint() {
 	w.ensureBuffer(hdc, width, height)
 	call(pGdiFlush) // GDI must be done with the buffer before Go writes to it
 
-	w.texts, w.hits = w.texts[:0], w.hits[:0]
-	w.cv.Fill(cBg)
-	w.drawHeader()
-	if w.page == pageAbout {
-		w.drawAbout(float64(height) * 96 / float64(w.dpi))
-	} else {
-		w.drawMain()
-	}
+	w.scene = ui.Layout(uiState(), w.page, w.hover, w.dpi)
+	w.scene.Draw(&w.cv)
 
 	// GDI pass: icon and text on top of the shapes.
-	call(pDrawIconEx, w.memDC, uintptr(w.px(18)), uintptr(w.px(17)), w.iconHeader, uintptr(w.px(34)), uintptr(w.px(34)), 0, 0, 3)
+	i := gdiRect(w.scene.Icon)
+	call(pDrawIconEx, w.memDC, uintptr(i.left), uintptr(i.top), w.iconHeader, uintptr(i.right-i.left), uintptr(i.bottom-i.top), 0, 0, 3)
 	call(pSetBkMode, w.memDC, 1) // TRANSPARENT
-	for _, t := range w.texts {
-		call(pSelectObject, w.memDC, t.font)
-		call(pSetTextColor, w.memDC, colorRef(t.color))
-		r := t.r
-		call(pDrawTextW, w.memDC, utf16(t.s), ^uintptr(0), uintptr(unsafe.Pointer(&r)), t.flags)
+	for _, t := range w.scene.Texts {
+		call(pSelectObject, w.memDC, w.fonts[t.Font])
+		call(pSetTextColor, w.memDC, colorRef(t.Color))
+		r := gdiRect(t.Rect)
+		call(pDrawTextW, w.memDC, utf16(t.S), ^uintptr(0), uintptr(unsafe.Pointer(&r)), drawFlags[t.Align])
 	}
 	call(pBitBlt, hdc, 0, 0, uintptr(width), uintptr(height), w.memDC, 0, 0, 0x00CC0020 /*SRCCOPY*/)
 }
 
-func (w *settingsWindow) drawHeader() {
-	w.text(appName, 62, 13, 300, 26, w.fTitle, cText, dtLine)
-	w.text(T("tagline"), 62, 38, 300, 18, w.fBody, cMuted, dtLine)
-}
+var drawFlags = map[ui.Align]uintptr{ui.Left: dtLine, ui.Center: dtLine | dtCenter, ui.Right: dtLine | dtRight, ui.Wrap: dtWordWrap | dtNoPrefix}
 
-func (w *settingsWindow) drawMain() {
-	s := currentStatus()
-	ex := exclude.Load()
-
-	// Status card: state, detail line, CPU grid and legend.
-	y := 68.0
-	cardH := statusCardHeight()
-	w.card(16, y, 364, y+cardH, 10, cBorder, cCard)
-	dot := map[state]canvas.Color{stateIdle: cIdle, stateOK: cAccent, stateError: cRed}[s.state]
-	w.cv.Circle(w.pf(33), w.pf(y+24), w.pf(5), dot)
-	main, detail := statusLines(s)
-	if detail == "" {
-		detail = plannedSummary()
-	}
-	main = strings.TrimLeft(main, "✔✖ ") // the colored dot already shows the state
-	w.text(main, 46, y+13, 304, 22, w.fBold, cText, dtLine)
-	w.text(detail, 28, y+36, 322, 18, w.fBody, cMuted, dtLine)
-
-	cpus := cpuList()
-	cols := min(len(cpus), gridCols)
-	const gap = 4.0
-	cw := (320 - gap*float64(cols-1)) / float64(max(cols, 1))
-	for k, cpu := range cpus {
-		x := 30 + float64(k%gridCols)*(cw+gap)
-		cy := y + 62 + float64(k/gridCols)*26
-		fill, fg := cPlanned, cAccent // idle: planned use
-		switch {
-		case ex&(1<<cpu) != 0:
-			fill, fg = cRedDim, cRed
-		case s.state == stateOK && s.mask&(1<<cpu) != 0:
-			fill, fg = cAccentDim, cAccent
-		case s.state == stateError:
-			fill, fg = cHover, cMuted
-		}
-		w.shape(x, cy, x+cw, cy+22, 4, fill)
-		w.text(strconv.Itoa(cpu), x, cy, cw, 22, w.fCell, fg, dtLine|dtCenter)
-	}
-	ly := y + cardH - 26
-	w.shape(30, ly+5, 40, ly+15, 2, cAccent)
-	w.text(T("legend_used"), 46, ly, 140, 20, w.fSmall, cMuted, dtLine)
-	w.shape(190, ly+5, 200, ly+15, 2, cRed)
-	w.text(T("legend_removed"), 206, ly, 140, 20, w.fSmall, cMuted, dtLine)
-
-	// Segmented control: Core 0 | Core 0 and 1.
-	y += cardH + 14
-	w.text(strings.ToUpper(T("remove_group")), 18, y, 330, 16, w.fSection, cMuted, dtLine)
-	y += 22
-	w.card(16, y, 364, y+36, 9, cBorder, cSegBg)
-	for i, opt := range []struct {
-		id   int
-		mask uint64
-		key  string
-	}{{hitCore0, excludeCore0, "core0"}, {hitCore01, excludeCore01, "core01"}} {
-		x0 := 16 + float64(i)*174
-		fg := cText
-		switch {
-		case ex == opt.mask:
-			w.shape(x0+4, y+4, x0+170, y+32, 6, cAccent)
-			fg = cOnAccent
-		case w.hover == opt.id:
-			w.shape(x0+4, y+4, x0+170, y+32, 6, cHover)
-		}
-		w.text(T(opt.key), x0, y, 174, 36, w.fBold, fg, dtLine|dtCenter)
-		w.hit(x0, y, 174, 36, opt.id)
-	}
-
-	// Options card: two toggles and the language picker.
-	y += 36 + 16
-	w.text(strings.ToUpper(T("options")), 18, y, 330, 16, w.fSection, cMuted, dtLine)
-	y += 22
-	w.card(16, y, 364, y+132, 10, cBorder, cCard)
-	rows := []struct {
-		id    int
-		label string
-	}{{hitAutostart, T("autostart")}, {hitCloseToTray, T("close_tray")}, {hitLanguage, T("language")}}
-	for i, row := range rows {
-		ry := y + float64(i)*44
-		if w.hover == row.id {
-			w.shape(17, ry+1, 363, ry+43, 9, cHover)
-		}
-		if i > 0 {
-			w.shape(28, ry, 352, ry+1, 0, cBorder)
-		}
-		w.text(row.label, 30, ry, 220, 44, w.fBody, cText, dtLine)
-		w.hit(16, ry, 348, 44, row.id)
-	}
-	w.toggle(y, autostartEnabled())
-	w.toggle(y+44, closeToTray.Load())
-	w.text(languageLabel()+"  ▾", 150, y+88, 200, 44, w.fBody, cMuted, dtLine|dtRight)
-
-	// Footer: About link and credit.
-	y += 132 + 14
-	aboutColor := cMuted
-	if w.hover == hitAbout {
-		aboutColor = cAccent
-	}
-	w.text(T("about"), 18, y, 150, 18, w.fBody, aboutColor, dtLine)
-	w.hit(16, y-4, 120, 26, hitAbout)
-	w.text("v"+appVersion+" · "+creditName, 170, y, 194, 18, w.fSmall, cMuted, dtLine|dtRight)
-}
-
-// toggle draws a switch at the right edge of the options row starting at rowY.
-func (w *settingsWindow) toggle(rowY float64, on bool) {
-	x, y := 364-16-42.0, rowY+11
-	track, knobX := cTrackOff, x+11
-	if on {
-		track, knobX = cAccent, x+31
-	}
-	w.shape(x, y, x+42, y+22, 11, track)
-	w.cv.Circle(w.pf(knobX), w.pf(y+11), w.pf(8), cKnob)
-}
-
-func (w *settingsWindow) drawAbout(height float64) {
-	y := 68.0
-	w.card(16, y, 364, height-70, 10, cBorder, cCard)
-	w.text(T("about"), 32, y+14, 300, 22, w.fBold, cText, dtLine)
-	w.text(T("about_text"), 32, y+42, 316, 110, w.fBody, cMuted, dtWordWrap|dtNoPrefix)
-	ly := y + 160
-	for _, line := range []string{Tf("version", appVersion), T("license"), Tf("created_by", creditName)} {
-		w.text(line, 32, ly, 316, 22, w.fBody, cText, dtLine)
-		ly += 24
-	}
-	link := cAccent
-	if w.hover == hitLink {
-		link = cKnob
-	}
-	w.text("github.com/"+creditName, 32, ly, 316, 22, w.fBody, link, dtLine)
-	w.hit(30, ly, 160, 22, hitLink)
-
-	by := height - 56
-	fill := cCard
-	if w.hover == hitBack {
-		fill = cHover
-	}
-	w.card(16, by, 364, by+38, 9, cBorder, fill)
-	w.text("← "+T("back"), 16, by, 348, 38, w.fBold, cText, dtLine|dtCenter)
-	w.hit(16, by, 348, 38, hitBack)
-}
-
-func languageLabel() string {
-	if languageSetting() == "auto" {
-		return T("auto") + " (" + current.Load().name + ")"
-	}
-	return current.Load().name
+func gdiRect(r ui.Rect) winRect {
+	return winRect{int32(r.X0), int32(r.Y0), int32(r.X1), int32(r.Y1)}
 }
 
 // ---------------------------------------------------------------- input
 
-func (w *settingsWindow) click(id int) {
+// areaAt returns the clickable area under a client pixel.
+func (w *settingsWindow) areaAt(x, y int) ui.ID {
+	if w.scene == nil {
+		return ui.None
+	}
+	return w.scene.At(x, y)
+}
+
+func (w *settingsWindow) click(id ui.ID) {
 	switch id {
-	case hitCore0:
-		go setExclude(excludeCore0)
-	case hitCore01:
-		go setExclude(excludeCore01)
-	case hitAutostart:
+	case ui.Core0:
+		go setExclude(cpu.ExcludeCore0)
+	case ui.Core01:
+		go setExclude(cpu.ExcludeCore01)
+	case ui.Autostart:
 		go toggleAutostart(!autostartEnabled())
-	case hitCloseToTray:
-		go setCloseToTray(!closeToTray.Load())
-	case hitLanguage:
+	case ui.CloseToTray:
+		go toggleCloseToTray()
+	case ui.Language:
 		w.languageMenu()
-	case hitAbout:
-		w.page, w.hover = pageAbout, hitNone
-	case hitBack:
-		w.page, w.hover = pageMain, hitNone
-	case hitLink:
+	case ui.About:
+		w.page, w.hover = ui.AboutPage, ui.None
+	case ui.Back:
+		w.page, w.hover = ui.Main, ui.None
+	case ui.Link:
 		call(pShellExecuteW, w.hwnd, utf16("open"), utf16(creditURL), 0, 0, 1)
 	}
 	w.invalidate()
@@ -645,6 +391,7 @@ func (w *settingsWindow) click(id int) {
 // languageMenu pops up the language list under the language row.
 func (w *settingsWindow) languageMenu() {
 	const base = 1000
+	cur := settings.Load().Lang
 	check := func(on bool) uintptr {
 		if on {
 			return mfChecked
@@ -653,22 +400,23 @@ func (w *settingsWindow) languageMenu() {
 	}
 	m := call(pCreatePopupMenu)
 	defer call(pDestroyMenu, m)
-	call(pAppendMenuW, m, check(languageSetting() == "auto"), base, utf16(T("auto")))
+	call(pAppendMenuW, m, check(cur == i18n.Auto), base, utf16(lang.Load().T("auto")))
 	call(pAppendMenuW, m, mfSeparator, 0, 0)
-	for i, l := range languages {
-		call(pAppendMenuW, m, check(languageSetting() == l.code), uintptr(base+1+i), utf16(l.name))
+	for i, l := range i18n.All {
+		call(pAppendMenuW, m, check(cur == l.Code), uintptr(base+1+i), utf16(l.Name))
 	}
-	for _, h := range w.hits {
-		if h.id != hitLanguage {
+	for _, h := range w.scene.Areas {
+		if h.ID != ui.Language {
 			continue
 		}
-		pt := [2]int32{h.r.right - w.px(160), h.r.bottom}
+		r := gdiRect(h.Rect)
+		pt := [2]int32{r.right - w.px(160), r.bottom}
 		call(pClientToScreen, w.hwnd, uintptr(unsafe.Pointer(&pt)))
 		switch cmd := int(call(pTrackPopupMenu, m, tpmRetCmd, uintptr(pt[0]), uintptr(pt[1]), 0, w.hwnd, 0)); {
 		case cmd == base:
-			go setLanguage("auto")
-		case cmd > base && cmd <= base+len(languages):
-			go setLanguage(languages[cmd-base-1].code)
+			go setLanguage(i18n.Auto)
+		case cmd > base && cmd <= base+len(i18n.All):
+			go setLanguage(i18n.All[cmd-base-1].Code)
 		}
 	}
 }
@@ -694,7 +442,7 @@ func wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			call(pTrackMouseEvent, uintptr(unsafe.Pointer(&tme)))
 			w.tracking = true
 		}
-		if id := w.hitAt(x, y); id != w.hover {
+		if id := w.areaAt(int(x), int(y)); id != w.hover {
 			w.hover = id
 			w.invalidate()
 		}
@@ -702,33 +450,33 @@ func wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 
 	case wmMouseLeave:
 		w.tracking = false
-		if w.hover != hitNone {
-			w.hover = hitNone
+		if w.hover != ui.None {
+			w.hover = ui.None
 			w.invalidate()
 		}
 		return 0
 
 	case wmLButtonDown:
-		w.pressed = w.hitAt(x, y)
+		w.pressed = w.areaAt(int(x), int(y))
 		return 0
 
 	case wmLButtonUp:
-		if id := w.hitAt(x, y); id != hitNone && id == w.pressed {
+		if id := w.areaAt(int(x), int(y)); id != ui.None && id == w.pressed {
 			w.click(id)
 		}
-		w.pressed = hitNone
+		w.pressed = ui.None
 		return 0
 
 	case wmSetCursor:
-		if lParam&0xFFFF == 1 /*HTCLIENT*/ && w.hover != hitNone {
+		if lParam&0xFFFF == 1 /*HTCLIENT*/ && w.hover != ui.None {
 			call(pSetCursor, w.cursorHand)
 			return 1
 		}
 
 	case wmClose:
-		if closeToTray.Load() {
+		if settings.Load().CloseToTray {
 			call(pShowWindow, hwnd, 0) // SW_HIDE: keep running in the tray
-			w.page = pageMain
+			w.page = ui.Main
 		} else {
 			quit()
 		}
