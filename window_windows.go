@@ -8,16 +8,19 @@ package main
 // text is drawn on top with GDI (ClearType), and the result is blitted in one go.
 //
 // Everything runs on the thread that called runUI; other goroutines only PostMessage.
+// The window draws snapshots of the app state and never asks the system for anything.
 
 import (
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
+	"coregui/internal/app"
+	"coregui/internal/autostart"
 	"coregui/internal/canvas"
-	"coregui/internal/cpu"
 	"coregui/internal/i18n"
 	"coregui/internal/ui"
 	"golang.org/x/sys/windows"
@@ -51,9 +54,12 @@ var (
 	pInvalidateRect           = user32.NewProc("InvalidateRect")
 	pBeginPaint               = user32.NewProc("BeginPaint")
 	pEndPaint                 = user32.NewProc("EndPaint")
+	pGetWindowRect            = user32.NewProc("GetWindowRect")
+	pSetWindowPos             = user32.NewProc("SetWindowPos")
 	pGetClientRect            = user32.NewProc("GetClientRect")
 	pClientToScreen           = user32.NewProc("ClientToScreen")
 	pTrackMouseEvent          = user32.NewProc("TrackMouseEvent")
+	pMessageBoxW              = user32.NewProc("MessageBoxW")
 	pDrawTextW                = user32.NewProc("DrawTextW")
 	pDrawIconEx               = user32.NewProc("DrawIconEx")
 	pCreateFontW              = gdi32.NewProc("CreateFontW")
@@ -73,6 +79,8 @@ var (
 
 const (
 	creditURL = "https://github.com/fanti1"
+
+	windowStyle = 0x00C00000 | 0x00080000 | 0x00020000 // WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 
 	wmPaint       = 0x000F
 	wmClose       = 0x0010
@@ -134,6 +142,8 @@ type bitmapInfoHeader struct {
 
 // settingsWindow holds the window state. Only the UI thread touches it.
 type settingsWindow struct {
+	app                *app.App
+	tray               trayIcon
 	hwnd, inst         uintptr
 	dpi                int
 	fonts              [ui.NumFonts]uintptr
@@ -148,10 +158,7 @@ type settingsWindow struct {
 	page               ui.Page
 }
 
-var (
-	win     settingsWindow
-	winHwnd atomic.Uintptr // read by other goroutines to PostMessage
-)
+var winHwnd atomic.Uintptr // read by other goroutines to PostMessage
 
 // call invokes a Win32 function. uintptrescapes keeps pointers converted in the
 // arguments (e.g. uintptr(unsafe.Pointer(&x))) alive and pinned during the call.
@@ -188,22 +195,25 @@ func colorRef(c canvas.Color) uintptr { return uintptr(c.R) | uintptr(c.G)<<8 | 
 
 // runUI creates the window and the tray icon and runs the message loop on this
 // thread until the user exits. show=false starts in the tray (used by autostart).
-func runUI(show bool) {
+func runUI(a *app.App, show bool) {
 	runtime.LockOSThread()
 	enableDarkMenus()
-	win.create()
-	tray.init()
-	tray.add()
-	go run()
+	w := &settingsWindow{app: a}
+	w.tray = trayIcon{app: a, win: w}
+	w.create()
+	w.tray.init()
+	w.tray.add()
+	startApp(a)
 	if show {
-		win.show()
+		w.show()
 	}
 	var m winMsg
 	for call(pGetMessageW, uintptr(unsafe.Pointer(&m)), 0, 0, 0) != 0 {
 		call(pTranslateMessage, uintptr(unsafe.Pointer(&m)))
 		call(pDispatchMessageW, uintptr(unsafe.Pointer(&m)))
 	}
-	tray.remove()
+	a.Close(2 * time.Second)
+	w.tray.remove()
 }
 
 // quit ends the message loop (UI thread only).
@@ -221,7 +231,14 @@ func showExistingInstance() {
 	if h := call(pFindWindowW, utf16(appID+"Window"), 0); h != 0 {
 		call(pAllowSetForegroundWindow, 0xFFFFFFFF) // ASFW_ANY
 		call(pPostMessageW, h, wmShow, 0, 0)
+		return
 	}
+	messageBox(savedLanguage().T("already_running"), 0x40 /*MB_ICONINFORMATION*/)
+}
+
+// messageBox is for the few messages that have no window to appear in.
+func messageBox(text string, flags uintptr) {
+	call(pMessageBoxW, 0, utf16(text), utf16(ui.AppName), flags)
 }
 
 // enableDarkMenus makes popup menus (tray, language) dark. It uses uxtheme's
@@ -263,7 +280,7 @@ func (w *settingsWindow) create() {
 	w.iconHeader = call(pLoadImageW, w.inst, 1, 1, uintptr(w.px(34)), uintptr(w.px(34)), 0)
 
 	wc := wndClassEx{
-		wndProc:    windows.NewCallback(wndProc),
+		wndProc:    windows.NewCallback(w.wndProc),
 		instance:   w.inst,
 		icon:       w.iconBig,
 		iconSm:     w.iconSmall,
@@ -274,14 +291,10 @@ func (w *settingsWindow) create() {
 	wc.size = uint32(unsafe.Sizeof(wc))
 	call(pRegisterClassExW, uintptr(unsafe.Pointer(&wc)))
 
-	const style = 0x00C00000 | 0x00080000 | 0x00020000 // WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
-	all, _ := system{}.All()
-	r := winRect{0, 0, w.px(ui.Width), w.px(ui.Height(all))}
-	call(pAdjustWindowRectEx, uintptr(unsafe.Pointer(&r)), style, 0, 0)
-	ww, wh := r.right-r.left, r.bottom-r.top
+	ww, wh := w.outerSize()
 	x := (int32(call(pGetSystemMetrics, 0)) - ww) / 2
 	y := (int32(call(pGetSystemMetrics, 1)) - wh) / 2
-	w.hwnd = call(pCreateWindowExW, 0, utf16(appID+"Window"), utf16(ui.AppName), style,
+	w.hwnd = call(pCreateWindowExW, 0, utf16(appID+"Window"), utf16(ui.AppName), windowStyle,
 		uintptr(x), uintptr(y), uintptr(ww), uintptr(wh), 0, 0, w.inst, 0)
 	call(pSendMessageW, w.hwnd, wmSetIcon, 1, w.iconBig)
 	call(pSendMessageW, w.hwnd, wmSetIcon, 0, w.iconSmall)
@@ -293,7 +306,27 @@ func (w *settingsWindow) create() {
 	winHwnd.Store(w.hwnd)
 }
 
+// outerSize returns the window size, frame included, for the current content.
+func (w *settingsWindow) outerSize() (width, height int32) {
+	r := winRect{0, 0, w.px(ui.Width), w.px(w.app.State().Height())}
+	call(pAdjustWindowRectEx, uintptr(unsafe.Pointer(&r)), windowStyle, 0, 0)
+	return r.right - r.left, r.bottom - r.top
+}
+
+// refresh follows a new snapshot: the height changes when a notice comes or goes.
+func (w *settingsWindow) refresh() {
+	width, height := w.outerSize()
+	var r winRect
+	call(pGetWindowRect, w.hwnd, uintptr(unsafe.Pointer(&r)))
+	if r.bottom-r.top != height || r.right-r.left != width {
+		call(pSetWindowPos, w.hwnd, 0, 0, 0, uintptr(width), uintptr(height), 0x2|0x4|0x10 /*NOMOVE|NOZORDER|NOACTIVATE*/)
+	}
+	w.invalidate()
+	w.tray.update()
+}
+
 func (w *settingsWindow) show() {
+	w.app.Refresh() // what other programs changed while hidden
 	call(pShowWindow, w.hwnd, 1 /*SW_SHOWNORMAL*/)
 	call(pSetForegroundWindow, w.hwnd)
 }
@@ -334,7 +367,7 @@ func (w *settingsWindow) paint() {
 	w.ensureBuffer(hdc, width, height)
 	call(pGdiFlush) // GDI must be done with the buffer before Go writes to it
 
-	w.scene = ui.Layout(uiState(), w.page, w.hover, w.dpi)
+	w.scene = ui.Layout(w.app.State(), w.page, w.hover, w.dpi)
 	w.scene.Draw(&w.cv)
 
 	// GDI pass: icon and text on top of the shapes.
@@ -368,14 +401,17 @@ func (w *settingsWindow) areaAt(x, y int) ui.ID {
 
 func (w *settingsWindow) click(id ui.ID) {
 	switch id {
-	case ui.Core0:
-		go setExclude(cpu.ExcludeCore0)
-	case ui.Core01:
-		go setExclude(cpu.ExcludeCore01)
+	case ui.OptionCPU0, ui.OptionCore0, ui.OptionCore01:
+		w.app.SetMode(ui.OptionIDs[id])
 	case ui.Autostart:
-		go toggleAutostart(!autostartEnabled())
+		if w.app.State().Autostart == autostart.Disabled {
+			// Only the user can turn it on again, in the system's own page.
+			call(pShellExecuteW, w.hwnd, utf16("open"), utf16("ms-settings:startupapps"), 0, 0, 1)
+			break
+		}
+		w.app.ToggleAutostart()
 	case ui.CloseToTray:
-		go toggleCloseToTray()
+		w.app.ToggleCloseToTray()
 	case ui.Language:
 		w.languageMenu()
 	case ui.About:
@@ -391,7 +427,8 @@ func (w *settingsWindow) click(id ui.ID) {
 // languageMenu pops up the language list under the language row.
 func (w *settingsWindow) languageMenu() {
 	const base = 1000
-	cur := settings.Load().Lang
+	st := w.app.State()
+	cur := st.Settings.Lang
 	check := func(on bool) uintptr {
 		if on {
 			return mfChecked
@@ -400,7 +437,7 @@ func (w *settingsWindow) languageMenu() {
 	}
 	m := call(pCreatePopupMenu)
 	defer call(pDestroyMenu, m)
-	call(pAppendMenuW, m, check(cur == i18n.Auto), base, utf16(lang.Load().T("auto")))
+	call(pAppendMenuW, m, check(cur == i18n.Auto), base, utf16(st.Lang.T("auto")))
 	call(pAppendMenuW, m, mfSeparator, 0, 0)
 	for i, l := range i18n.All {
 		call(pAppendMenuW, m, check(cur == l.Code), uintptr(base+1+i), utf16(l.Name))
@@ -414,15 +451,14 @@ func (w *settingsWindow) languageMenu() {
 		call(pClientToScreen, w.hwnd, uintptr(unsafe.Pointer(&pt)))
 		switch cmd := int(call(pTrackPopupMenu, m, tpmRetCmd, uintptr(pt[0]), uintptr(pt[1]), 0, w.hwnd, 0)); {
 		case cmd == base:
-			go setLanguage(i18n.Auto)
+			w.app.SetLanguage(i18n.Auto)
 		case cmd > base && cmd <= base+len(i18n.All):
-			go setLanguage(i18n.All[cmd-base-1].Code)
+			w.app.SetLanguage(i18n.All[cmd-base-1].Code)
 		}
 	}
 }
 
-func wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
-	w := &win
+func (w *settingsWindow) wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	x, y := int32(int16(lParam)), int32(int16(lParam>>16))
 	switch msg {
 	case wmPaint:
@@ -474,7 +510,7 @@ func wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		}
 
 	case wmClose:
-		if settings.Load().CloseToTray {
+		if w.app.State().Settings.CloseToTray {
 			call(pShowWindow, hwnd, 0) // SW_HIDE: keep running in the tray
 			w.page = ui.Main
 		} else {
@@ -487,8 +523,7 @@ func wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmRefresh:
-		w.invalidate()
-		tray.update()
+		w.refresh()
 		return 0
 
 	case wmTray:
@@ -496,13 +531,13 @@ func wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		case wmLButtonUp:
 			w.show()
 		case wmRButtonUp, wmContextMenu:
-			tray.menu()
+			w.tray.menu()
 		}
 		return 0
 
-	case tray.taskbarCreated: // Explorer restarted: the icon must be added again
+	case w.tray.taskbarCreated: // Explorer restarted: the icon must be added again
 		if msg != 0 {
-			tray.add()
+			w.tray.add()
 			return 0
 		}
 	}

@@ -8,8 +8,12 @@ package ui
 import (
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"strings"
+	"syscall"
 
+	"coregui/internal/autostart"
 	"coregui/internal/config"
 	"coregui/internal/cpu"
 	"coregui/internal/enforcer"
@@ -21,56 +25,107 @@ const (
 	Credit  = "fanti1"
 )
 
-// State is everything the interface shows.
+// Notice tells the user that something they asked for did not work. Key is a text
+// with one %s for the cause.
+type Notice struct {
+	Key string
+	Err error
+}
+
+// State is an immutable snapshot of everything the interface shows.
 type State struct {
 	Status    enforcer.Status
 	Settings  config.Settings
-	System    cpu.Mask // every CPU of the system, 0 if unknown
-	Autostart bool
+	Autostart autostart.State
 	Lang      *i18n.Language
 	Version   string
+	Notice    *Notice
 }
 
-// StatusLines returns the main status line and the detail line.
-func (s *State) StatusLines() (main, detail string) {
+// StatusLines returns the title of the current state and its explanation.
+func (s *State) StatusLines() (title, detail string) {
 	st, l := s.Status, s.Lang
 	switch st.State {
-	case enforcer.OK:
-		return l.Tf("running_ok", s.excludedName(), joinInts(st.PIDs)), l.Tf("verified", st.Mask)
-	case enforcer.Error:
-		return l.Tf("running_err", joinInts(st.PIDs)), l.Tf("error", s.errText(st.Err))
+	case enforcer.Applying:
+		return l.T("applying"), l.Tf("applying_text", st.Target)
+	case enforcer.Verified:
+		return l.Tf("verified", s.ModeName(st.Mode)), l.Tf("verified_text", st.Actual, joinInts(st.PIDs))
+	case enforcer.NoPermission:
+		return l.T("denied"), l.T("denied_text")
+	case enforcer.Unsupported:
+		return l.T("unsupported"), l.T("unsupported_text")
+	case enforcer.Failed:
+		return l.T("failed"), l.Tf("error", s.errText(st.Err))
 	}
-	return l.T("waiting"), s.planned()
+	if st.Target == 0 {
+		return l.T("waiting"), l.Tf("error", l.T("not_enough"))
+	}
+	return l.T("waiting"), l.Tf("planned", st.Target, st.Topology.All())
+}
+
+// Symbol marks a state where color alone or no color is available.
+func Symbol(s enforcer.State) string {
+	switch s {
+	case enforcer.Idle, enforcer.Applying:
+		return "…"
+	case enforcer.Verified:
+		return "✔"
+	}
+	return "✖"
 }
 
 func (s *State) Tooltip() string {
-	l := s.Lang
-	switch s.Status.State {
-	case enforcer.OK:
-		return AppName + " — " + l.Tf("tip_ok", s.excludedName())
-	case enforcer.Error:
-		return AppName + " — " + l.Tf("tip_err", s.errText(s.Status.Err))
-	}
-	return AppName + " — " + l.T("tip_wait")
+	title, _ := s.StatusLines()
+	return AppName + " — " + title
 }
 
-// planned describes what applies on this machine, e.g. "CS2 will use: CPU 1-15 (of 0-15)".
-func (s *State) planned() string {
-	if s.System == 0 {
-		return s.Lang.T("cpus_unknown")
+// NoticeText returns the current notice, or "".
+func (s *State) NoticeText() string {
+	if s.Notice == nil {
+		return ""
 	}
-	want, err := cpu.Target(s.System, s.Settings.Exclude)
-	if err != nil {
-		return s.Lang.Tf("error", s.errText(err))
-	}
-	return s.Lang.Tf("planned", want, s.System)
+	return s.Lang.Tf(s.Notice.Key, s.errText(s.Notice.Err))
 }
 
-func (s *State) excludedName() string {
-	if s.Settings.Exclude == cpu.ExcludeCore01 {
+// ModeName names a mode: "Core 0".
+func (s *State) ModeName(m cpu.Mode) string {
+	switch m {
+	case cpu.CPU0:
+		return "CPU 0"
+	case cpu.Core01:
 		return s.Lang.T("core01")
 	}
 	return s.Lang.T("core0")
+}
+
+// OptionName names an option with the CPUs it removes: "Core 0 (CPU 0-1)".
+func (s *State) OptionName(o cpu.Option) string {
+	return s.ModeName(o.Mode) + " (" + s.OptionDetail(o) + ")"
+}
+
+// OptionDetail tells what an option removes: "CPU 0-1".
+func (s *State) OptionDetail(o cpu.Option) string {
+	if o.Mode == cpu.CPU0 {
+		return s.Lang.T("one_thread")
+	}
+	return "CPU " + o.Excluded.String()
+}
+
+// Selected reports whether an option is the one in use. Two modes that remove the
+// same CPUs are the same option.
+func (s *State) Selected(o cpu.Option) bool {
+	return o.Excluded == s.Status.Topology.Excluded(s.Settings.Mode)
+}
+
+// AutostartHint explains an autostart entry that does not work ("" if all is well).
+func (s *State) AutostartHint() string {
+	switch s.Autostart {
+	case autostart.Moved:
+		return s.Lang.T("autostart_moved")
+	case autostart.Disabled:
+		return s.Lang.T("autostart_disabled")
+	}
+	return ""
 }
 
 func (s *State) errText(err error) string {
@@ -82,10 +137,31 @@ func (s *State) errText(err error) string {
 	case errors.Is(err, enforcer.ErrRejected):
 		return s.Lang.T("rejected")
 	}
-	return err.Error() // OS errors are already localized by the OS
+	return Cause(err).Error() // OS errors are already localized by the OS
 }
 
-func (s *State) languageLabel() string {
+// Cause strips file paths from an error: they are long, and they contain the user's
+// name, which must not end up in a log or in a bug report.
+func Cause(err error) error {
+	var pe *fs.PathError
+	var le *os.LinkError
+	var se *os.SyscallError
+	var en syscall.Errno
+	switch {
+	case errors.As(err, &en):
+		return en
+	case errors.As(err, &pe):
+		return pe.Err
+	case errors.As(err, &le):
+		return le.Err
+	case errors.As(err, &se):
+		return se.Err
+	}
+	return err
+}
+
+// LanguageLabel names the language in use: "Automatic (English)".
+func (s *State) LanguageLabel() string {
 	if s.Settings.Lang == i18n.Auto {
 		return s.Lang.T("auto") + " (" + s.Lang.Name + ")"
 	}

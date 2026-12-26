@@ -8,30 +8,53 @@ package main
 // every option, including the language submenu.
 
 import (
+	"image/color"
+	"os"
+	"os/signal"
 	"sync"
 	"sync/atomic"
+	"syscall"
+	"time"
 
+	"coregui/internal/app"
+	"coregui/internal/autostart"
 	"coregui/internal/cpu"
 	"coregui/internal/enforcer"
 	"coregui/internal/i18n"
+	"coregui/internal/icon"
+	"coregui/internal/ui"
 	"fyne.io/systray"
 )
 
 var trayUI atomic.Pointer[tray]
 
 type tray struct {
+	app   *app.App
+	icons map[color.RGBA][]byte
+
 	mu                 sync.Mutex
-	icons              iconSet
-	lastIcon           enforcer.State
+	shown              color.RGBA
 	status, detail     *systray.MenuItem
-	rm0, rm01          *systray.MenuItem
+	notice             *systray.MenuItem
+	group              *systray.MenuItem
+	options            map[cpu.Mode]*systray.MenuItem
 	autostart, exit    *systray.MenuItem
 	langMenu, langAuto *systray.MenuItem
 	langItems          []*systray.MenuItem // one per language
 }
 
 // runUI runs the tray until the user exits. Linux has no window, so show is ignored.
-func runUI(show bool) { systray.Run(onReady, nil) }
+func runUI(a *app.App, show bool) {
+	startApp(a)
+	go func() { // logout and Ctrl+C: leave in order
+		c := make(chan os.Signal, 1)
+		signal.Notify(c, syscall.SIGTERM, syscall.SIGINT)
+		<-c
+		systray.Quit()
+	}()
+	systray.Run(func() { newTray(a) }, nil)
+	a.Close(2 * time.Second)
+}
 
 // refreshUI redraws the tray from the current state. Safe from any goroutine.
 func refreshUI() {
@@ -40,18 +63,27 @@ func refreshUI() {
 	}
 }
 
-func showExistingInstance() {}
+// showExistingInstance tells where the running instance is: it has no window to show.
+func showExistingInstance() { notify(savedLanguage().T("already_running")) }
 
-func onReady() {
-	t := &tray{icons: makeIcons(), lastIcon: -1}
+func newTray(a *app.App) {
+	t := &tray{app: a, icons: map[color.RGBA][]byte{}, options: map[cpu.Mode]*systray.MenuItem{}}
+	for _, c := range []color.RGBA{icon.Gray, icon.Green, icon.Red} {
+		t.icons[c] = icon.PNG(icon.Draw(64, c))
+	}
 
 	t.status = systray.AddMenuItem("", "")
 	t.status.Disable()
 	t.detail = systray.AddMenuItem("", "")
 	t.detail.Disable()
+	t.notice = systray.AddMenuItem("", "")
+	t.notice.Disable()
 	systray.AddSeparator()
-	t.rm0 = systray.AddMenuItemCheckbox("", "", false)
-	t.rm01 = systray.AddMenuItemCheckbox("", "", false)
+	t.group = systray.AddMenuItem("", "")
+	t.group.Disable()
+	for _, m := range []cpu.Mode{cpu.CPU0, cpu.Core0, cpu.Core01} {
+		t.options[m] = systray.AddMenuItemCheckbox("", "", false)
+	}
 	systray.AddSeparator()
 	t.autostart = systray.AddMenuItemCheckbox("", "", false)
 	t.langMenu = systray.AddMenuItem("", "")
@@ -65,23 +97,23 @@ func onReady() {
 	trayUI.Store(t)
 	t.refresh()
 
-	onClick(t.rm0, func() { setExclude(cpu.ExcludeCore0) })
-	onClick(t.rm01, func() { setExclude(cpu.ExcludeCore01) })
-	onClick(t.autostart, func() { toggleAutostart(!autostartEnabled()) })
-	onClick(t.langAuto, func() { setLanguage(i18n.Auto) })
+	for m, item := range t.options {
+		onClick(item, func() { a.SetMode(m) })
+	}
+	onClick(t.autostart, a.ToggleAutostart)
+	onClick(t.langAuto, func() { a.SetLanguage(i18n.Auto) })
 	for i, item := range t.langItems {
-		code := i18n.All[i].Code
-		onClick(item, func() { setLanguage(code) })
+		onClick(item, func() { a.SetLanguage(i18n.All[i].Code) })
 	}
 	onClick(t.exit, systray.Quit)
-
-	go run()
+	go func() { // what other programs changed since the last time
+		for range systray.TrayOpenedCh {
+			a.Refresh()
+		}
+	}()
 }
 
 func onClick(item *systray.MenuItem, f func()) {
-	if item == nil {
-		return
-	}
 	go func() {
 		for range item.ClickedCh {
 			f()
@@ -89,28 +121,56 @@ func onClick(item *systray.MenuItem, f func()) {
 	}()
 }
 
+// iconColor maps a state to the color of the tray icon.
+func iconColor(st enforcer.State) color.RGBA {
+	switch st {
+	case enforcer.Idle, enforcer.Applying:
+		return icon.Gray
+	case enforcer.Verified:
+		return icon.Green
+	}
+	return icon.Red
+}
+
 // refresh updates every tray text, check mark and the icon from the current state.
 func (t *tray) refresh() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	s := uiState()
+	s := t.app.State()
 	T := s.Lang.T
-	if st := s.Status.State; st != t.lastIcon {
-		systray.SetIcon(map[enforcer.State][]byte{enforcer.Idle: t.icons.idle, enforcer.OK: t.icons.ok, enforcer.Error: t.icons.err}[st])
-		t.lastIcon = st
+	if c := iconColor(s.Status.State); c != t.shown {
+		systray.SetIcon(t.icons[c])
+		t.shown = c
 	}
 	systray.SetTooltip(s.Tooltip())
 
-	main, detail := s.StatusLines()
-	t.status.SetTitle(main)
+	title, detail := s.StatusLines()
+	t.status.SetTitle(ui.Symbol(s.Status.State) + " " + title)
 	t.detail.SetTitle(detail)
-	t.rm0.SetTitle(T("remove0"))
-	setChecked(t.rm0, s.Settings.Exclude == cpu.ExcludeCore0)
-	t.rm01.SetTitle(T("remove01"))
-	setChecked(t.rm01, s.Settings.Exclude == cpu.ExcludeCore01)
-	t.autostart.SetTitle(T("autostart"))
-	setChecked(t.autostart, s.Autostart)
+	setVisible(t.notice, s.Notice != nil)
+	t.notice.SetTitle("⚠ " + s.NoticeText())
+	t.group.SetTitle(T("remove_group"))
+	for _, item := range t.options {
+		item.Hide()
+	}
+	for _, o := range s.Status.Topology.Options() {
+		item := t.options[o.Mode]
+		item.SetTitle(s.OptionName(o))
+		setChecked(item, s.Selected(o))
+		if o.Enabled {
+			item.Enable()
+		} else {
+			item.Disable()
+		}
+		item.Show()
+	}
+	title = T("autostart")
+	if hint := s.AutostartHint(); hint != "" {
+		title += " — " + hint
+	}
+	t.autostart.SetTitle(title)
+	setChecked(t.autostart, s.Autostart == autostart.On)
 	t.langMenu.SetTitle(T("language"))
 	t.langAuto.SetTitle(T("auto"))
 	setChecked(t.langAuto, s.Settings.Lang == i18n.Auto)
@@ -118,6 +178,14 @@ func (t *tray) refresh() {
 		setChecked(item, s.Settings.Lang == i18n.All[i].Code)
 	}
 	t.exit.SetTitle(T("exit"))
+}
+
+func setVisible(item *systray.MenuItem, on bool) {
+	if on {
+		item.Show()
+	} else {
+		item.Hide()
+	}
 }
 
 func setChecked(item *systray.MenuItem, on bool) {

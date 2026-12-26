@@ -11,9 +11,12 @@ import (
 	"image/color"
 	"unsafe"
 
+	"coregui/internal/app"
+	"coregui/internal/autostart"
 	"coregui/internal/cpu"
 	"coregui/internal/enforcer"
 	"coregui/internal/icon"
+	"coregui/internal/ui"
 	"golang.org/x/sys/windows"
 )
 
@@ -53,11 +56,10 @@ const (
 // Tray menu command IDs.
 const (
 	cmdOpen = 1 + iota
-	cmdCore0
-	cmdCore01
 	cmdAutostart
 	cmdCloseToTray
 	cmdExit
+	cmdMode // + cpu.Mode
 )
 
 type notifyIconData struct {
@@ -76,27 +78,38 @@ type notifyIconData struct {
 }
 
 type trayIcon struct {
-	icons          map[enforcer.State]uintptr
+	app            *app.App
+	win            *settingsWindow
+	icons          map[color.RGBA]uintptr
 	taskbarCreated uintptr // message Explorer broadcasts after restarting
 }
 
-var tray trayIcon
-
-// init creates one HICON per state at the exact small-icon size (crisp at any DPI).
+// init creates one HICON per color at the exact small-icon size (crisp at any DPI).
 func (t *trayIcon) init() {
 	size := int(call(pGetSystemMetrics, 49)) // SM_CXSMICON
-	t.icons = map[enforcer.State]uintptr{}
-	for st, c := range map[enforcer.State]color.RGBA{enforcer.Idle: icon.Gray, enforcer.OK: icon.Green, enforcer.Error: icon.Red} {
+	t.icons = map[color.RGBA]uintptr{}
+	for _, c := range []color.RGBA{icon.Gray, icon.Green, icon.Red} {
 		bits := icon.ImageData(icon.Draw(size, c)) // DIB = icon resource format
-		t.icons[st] = call(pCreateIconFromResourceEx, uintptr(unsafe.Pointer(&bits[0])), uintptr(len(bits)),
+		t.icons[c] = call(pCreateIconFromResourceEx, uintptr(unsafe.Pointer(&bits[0])), uintptr(len(bits)),
 			1 /*fIcon*/, 0x00030000 /*version*/, uintptr(size), uintptr(size), 0)
 	}
 	t.taskbarCreated = call(pRegisterWindowMessageW, utf16("TaskbarCreated"))
 }
 
+// iconColor maps a state to the color of the tray icon.
+func iconColor(st enforcer.State) color.RGBA {
+	switch st {
+	case enforcer.Idle, enforcer.Applying:
+		return icon.Gray
+	case enforcer.Verified:
+		return icon.Green
+	}
+	return icon.Red
+}
+
 func (t *trayIcon) data(flags uint32) *notifyIconData {
-	s := uiState()
-	d := &notifyIconData{hwnd: win.hwnd, id: 1, flags: flags, callback: wmTray, icon: t.icons[s.Status.State]}
+	s := t.app.State()
+	d := &notifyIconData{hwnd: t.win.hwnd, id: 1, flags: flags, callback: wmTray, icon: t.icons[iconColor(s.Status.State)]}
 	d.size = uint32(unsafe.Sizeof(*d))
 	tip, _ := windows.UTF16FromString(s.Tooltip())
 	if len(tip) > len(d.tip) {
@@ -128,42 +141,52 @@ func (t *trayIcon) menu() {
 		}
 		return 0
 	}
-	s := uiState()
+	t.app.Refresh()
+	s := t.app.State()
 	T := s.Lang.T
-	main, detail := s.StatusLines()
+	title, detail := s.StatusLines()
 	add(mfString, cmdOpen, T("open"))
 	call(pSetMenuDefaultItem, m, cmdOpen, 0) // bold, like most tray apps
 	add(mfSeparator, 0, "")
-	add(mfString|mfGrayed, 0, main)
+	add(mfString|mfGrayed, 0, ui.Symbol(s.Status.State)+" "+title)
 	add(mfString|mfGrayed, 0, detail)
 	add(mfSeparator, 0, "")
-	add(mfString|check(s.Settings.Exclude == cpu.ExcludeCore0), cmdCore0, T("remove0"))
-	add(mfString|check(s.Settings.Exclude == cpu.ExcludeCore01), cmdCore01, T("remove01"))
+	add(mfString|mfGrayed, 0, T("remove_group"))
+	for _, o := range s.Status.Topology.Options() {
+		flags := mfString | check(s.Selected(o))
+		if !o.Enabled {
+			flags |= mfGrayed
+		}
+		add(flags, cmdMode+uintptr(o.Mode), s.OptionName(o))
+	}
 	add(mfSeparator, 0, "")
-	add(mfString|check(s.Autostart), cmdAutostart, T("autostart"))
+	label := T("autostart")
+	if hint := s.AutostartHint(); hint != "" {
+		label += " — " + hint
+	}
+	add(mfString|check(s.Autostart == autostart.On), cmdAutostart, label)
 	add(mfString|check(s.Settings.CloseToTray), cmdCloseToTray, T("close_tray"))
 	add(mfSeparator, 0, "")
 	add(mfString, cmdExit, T("exit"))
 
 	var pt [2]int32
 	call(pGetCursorPos, uintptr(unsafe.Pointer(&pt)))
-	call(pSetForegroundWindow, win.hwnd) // required so the menu closes when clicking elsewhere
-	cmd := call(pTrackPopupMenu, m, tpmRetCmd|tpmRightBtn, uintptr(pt[0]), uintptr(pt[1]), 0, win.hwnd, 0)
+	call(pSetForegroundWindow, t.win.hwnd) // required so the menu closes when clicking elsewhere
+	cmd := call(pTrackPopupMenu, m, tpmRetCmd|tpmRightBtn, uintptr(pt[0]), uintptr(pt[1]), 0, t.win.hwnd, 0)
 	call(pDestroyMenu, m)
-	call(pPostMessageW, win.hwnd, 0, 0, 0) // WM_NULL, per TrackPopupMenu docs
+	call(pPostMessageW, t.win.hwnd, 0, 0, 0) // WM_NULL, per TrackPopupMenu docs
 
 	switch cmd {
+	case 0:
 	case cmdOpen:
-		win.show()
-	case cmdCore0:
-		go setExclude(cpu.ExcludeCore0)
-	case cmdCore01:
-		go setExclude(cpu.ExcludeCore01)
+		t.win.show()
 	case cmdAutostart:
-		go toggleAutostart(!s.Autostart)
+		t.win.click(ui.Autostart)
 	case cmdCloseToTray:
-		go toggleCloseToTray()
+		t.win.click(ui.CloseToTray)
 	case cmdExit:
 		quit()
+	default:
+		t.app.SetMode(cpu.Mode(cmd - cmdMode))
 	}
 }

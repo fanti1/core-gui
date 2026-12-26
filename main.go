@@ -14,11 +14,15 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"slices"
-)
+	"time"
 
-// minimizedArg is used by autostart: start in the tray, window hidden.
-const minimizedArg = "--minimized"
+	"coregui/internal/app"
+	"coregui/internal/autostart"
+	"coregui/internal/config"
+	"coregui/internal/i18n"
+)
 
 var (
 	// appVersion is set by the release build: -ldflags "-X main.appVersion=1.2.3".
@@ -31,9 +35,32 @@ var (
 
 func main() {
 	if !acquireSingleInstance() {
-		showExistingInstance() // bring the running instance's window to front
+		showExistingInstance()
 		return
 	}
-	loadSettings()
-	runUI(!slices.Contains(os.Args[1:], minimizedArg))
+	a := app.New(system{}, configFile(), appVersion, refreshUI)
+	runUI(a, !slices.Contains(os.Args[1:], autostart.Minimized))
+}
+
+// startApp runs the app loop in the background until a.Close.
+func startApp(a *app.App) {
+	t := time.NewTicker(app.PollInterval)
+	go func() {
+		defer t.Stop()
+		a.Run(t.C)
+	}()
+}
+
+func configFile() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "coregui", "config")
+}
+
+// savedLanguage is for messages shown before the app starts.
+func savedLanguage() *i18n.Language {
+	s, _ := config.Load(configFile())
+	return i18n.Resolve(s.Lang, system{}.Languages())
 }

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"coregui/internal/autostart"
 	"coregui/internal/canvas"
 	"coregui/internal/cpu"
 	"coregui/internal/enforcer"
@@ -17,8 +18,9 @@ type ID int
 
 const (
 	None ID = iota
-	Core0
-	Core01
+	OptionCPU0
+	OptionCore0
+	OptionCore01
 	Autostart
 	CloseToTray
 	Language
@@ -26,6 +28,18 @@ const (
 	Back
 	Link
 )
+
+// OptionIDs maps the areas of the "Remove from CS2" control to modes.
+var OptionIDs = map[ID]cpu.Mode{OptionCPU0: cpu.CPU0, OptionCore0: cpu.Core0, OptionCore01: cpu.Core01}
+
+func optionID(m cpu.Mode) ID {
+	for id, mode := range OptionIDs {
+		if mode == m {
+			return id
+		}
+	}
+	return None
+}
 
 type Page int
 
@@ -62,20 +76,27 @@ const Width = 380
 
 const gridCols = 16
 
-func statusCardHeight(sys cpu.Mask) float64 {
-	rows := (len(sys.List()) + gridCols - 1) / gridCols
-	return 64 + float64(rows)*26 + 24
+func (s *State) statusCardHeight() float64 {
+	rows := (s.Status.Topology.All().Count() + gridCols - 1) / gridCols
+	return 82 + float64(rows)*26 + 24
 }
 
-// Height is the client height of the window in DIP.
-func Height(sys cpu.Mask) float64 {
-	return 68 + statusCardHeight(sys) + 14 + 58 + 16 + 22 + 132 + 14 + 18 + 14
+func (s *State) noticeHeight() float64 {
+	if s.Notice == nil {
+		return 0
+	}
+	return 46 + 14
+}
+
+// Height is the client height of the window in DIP. It changes with the notice.
+func (s *State) Height() float64 {
+	return 68 + s.statusCardHeight() + 14 + 22 + 46 + 16 + 22 + 132 + 14 + s.noticeHeight() + 18 + 14
 }
 
 // Layout places everything on a page. hover is the area under the mouse.
 func Layout(st *State, page Page, hover ID, dpi int) *Scene {
 	s := &Scene{Background: cBg, scale: float64(dpi) / 96}
-	size := s.px(0, 0, Width, Height(st.System))
+	size := s.px(0, 0, Width, st.Height())
 	s.W, s.H = int(size.X1), int(size.Y1)
 
 	s.Icon = s.px(18, 17, 34, 34)
@@ -90,33 +111,39 @@ func Layout(st *State, page Page, hover ID, dpi int) *Scene {
 }
 
 func (s *Scene) main(st *State, hover ID) {
-	ex, l := st.Settings.Exclude, st.Lang
+	l := st.Lang
+	bad := st.Status.State >= enforcer.NoPermission
 
 	// Status card: state, detail line, CPU grid and legend.
 	y := 68.0
-	cardH := statusCardHeight(st.System)
+	cardH := st.statusCardHeight()
 	s.card(16, y, 364, y+cardH, 10, cBorder, cCard)
-	dot := map[enforcer.State]canvas.Color{enforcer.Idle: cIdle, enforcer.OK: cAccent, enforcer.Error: cRed}[st.Status.State]
+	dot := cIdle
+	switch {
+	case st.Status.State == enforcer.Verified:
+		dot = cAccent
+	case bad:
+		dot = cRed
+	}
 	s.circle(33, y+24, 5, dot)
-	main, detail := st.StatusLines()
-	main = strings.TrimLeft(main, "✔✖ ") // the colored dot already shows the state
-	s.text(main, 46, y+13, 304, 22, FontBold, cText, Left)
-	s.text(detail, 28, y+36, 322, 18, FontBody, cMuted, Left)
+	title, detail := st.StatusLines()
+	s.text(title, 46, y+13, 304, 22, FontBold, cText, Left)
+	s.text(detail, 28, y+36, 322, 36, FontBody, cMuted, Wrap)
 
-	cpus := st.System.List()
+	cpus := st.Status.Topology.All().List()
 	cols := min(len(cpus), gridCols)
 	const gap = 4.0
 	cw := (320 - gap*float64(cols-1)) / float64(max(cols, 1))
 	for k, n := range cpus {
 		x := 30 + float64(k%gridCols)*(cw+gap)
-		cy := y + 62 + float64(k/gridCols)*26
+		cy := y + 80 + float64(k/gridCols)*26
 		fill, fg := cPlanned, cAccent // idle: planned use
 		switch {
-		case ex.Has(n):
+		case st.Status.Excluded.Has(n):
 			fill, fg = cRedDim, cRed
-		case st.Status.State == enforcer.OK && st.Status.Mask.Has(n):
+		case st.Status.State == enforcer.Verified && st.Status.Actual.Has(n):
 			fill, fg = cAccentDim, cAccent
-		case st.Status.State == enforcer.Error:
+		case bad:
 			fill, fg = cHover, cMuted
 		}
 		s.shape(x, cy, x+cw, cy+22, 4, fill)
@@ -128,31 +155,34 @@ func (s *Scene) main(st *State, hover ID) {
 	s.shape(190, ly+5, 200, ly+15, 2, cRed)
 	s.text(l.T("legend_removed"), 206, ly, 140, 20, FontSmall, cMuted, Left)
 
-	// Segmented control: Core 0 | Core 0 and 1.
+	// Segmented control: what to remove. Each option says which CPUs it removes here.
 	y += cardH + 14
 	s.text(strings.ToUpper(l.T("remove_group")), 18, y, 330, 16, FontSection, cMuted, Left)
 	y += 22
-	s.card(16, y, 364, y+36, 9, cBorder, cSegBg)
-	for i, opt := range []struct {
-		id   ID
-		mask cpu.Mask
-		key  string
-	}{{Core0, cpu.ExcludeCore0, "core0"}, {Core01, cpu.ExcludeCore01, "core01"}} {
-		x0 := 16 + float64(i)*174
-		fg := cText
+	s.card(16, y, 364, y+46, 9, cBorder, cSegBg)
+	opts := st.Status.Topology.Options()
+	ow := 348 / float64(max(len(opts), 1))
+	for i, opt := range opts {
+		id, x0 := optionID(opt.Mode), 16+float64(i)*ow
+		fg, sub := cText, cMuted
 		switch {
-		case ex == opt.mask:
-			s.shape(x0+4, y+4, x0+170, y+32, 6, cAccent)
-			fg = cOnAccent
-		case hover == opt.id:
-			s.shape(x0+4, y+4, x0+170, y+32, 6, cHover)
+		case st.Selected(opt):
+			s.shape(x0+4, y+4, x0+ow-4, y+42, 6, cAccent)
+			fg, sub = cOnAccent, cOnAccent
+		case !opt.Enabled:
+			fg, sub = cIdle, cIdle
+		case hover == id:
+			s.shape(x0+4, y+4, x0+ow-4, y+42, 6, cHover)
 		}
-		s.text(l.T(opt.key), x0, y, 174, 36, FontBold, fg, Center)
-		s.area(x0, y, 174, 36, opt.id)
+		s.text(st.ModeName(opt.Mode), x0+4, y+5, ow-8, 20, FontBold, fg, Center)
+		s.text(st.OptionDetail(opt), x0+4, y+23, ow-8, 17, FontSmall, sub, Center)
+		if opt.Enabled {
+			s.area(x0, y, ow, 46, id)
+		}
 	}
 
 	// Options card: two toggles and the language picker.
-	y += 36 + 16
+	y += 46 + 16
 	s.text(strings.ToUpper(l.T("options")), 18, y, 330, 16, FontSection, cMuted, Left)
 	y += 22
 	s.card(16, y, 364, y+132, 10, cBorder, cCard)
@@ -168,15 +198,26 @@ func (s *Scene) main(st *State, hover ID) {
 		if i > 0 {
 			s.shape(28, ry, 352, ry+1, 0, cBorder)
 		}
-		s.text(row.label, 30, ry, 220, 44, FontBody, cText, Left)
+		if hint := st.AutostartHint(); row.id == Autostart && hint != "" {
+			s.text(row.label, 30, ry+5, 270, 18, FontBody, cText, Left)
+			s.text(hint, 30, ry+22, 270, 16, FontSmall, cRed, Left)
+		} else {
+			s.text(row.label, 30, ry, 270, 44, FontBody, cText, Left)
+		}
 		s.area(16, ry, 348, 44, row.id)
 	}
-	s.toggle(y, st.Autostart)
+	s.toggle(y, st.Autostart == autostart.On)
 	s.toggle(y+44, st.Settings.CloseToTray)
-	s.text(st.languageLabel()+"  ▾", 150, y+88, 200, 44, FontBody, cMuted, Right)
+	s.text(st.LanguageLabel()+"  ▾", 150, y+88, 200, 44, FontBody, cMuted, Right)
+
+	y += 132 + 14
+	if st.Notice != nil {
+		s.card(16, y, 364, y+46, 9, cRed, cCard)
+		s.text(st.NoticeText(), 28, y+5, 324, 36, FontBody, cText, Wrap)
+		y += st.noticeHeight()
+	}
 
 	// Footer: About link and credit.
-	y += 132 + 14
 	aboutColor := cMuted
 	if hover == About {
 		aboutColor = cAccent
@@ -199,7 +240,7 @@ func (s *Scene) toggle(rowY float64, on bool) {
 
 func (s *Scene) about(st *State, hover ID) {
 	l := st.Lang
-	height := Height(st.System)
+	height := st.Height()
 	y := 68.0
 	s.card(16, y, 364, height-70, 10, cBorder, cCard)
 	s.text(l.T("about"), 32, y+14, 300, 22, FontBold, cText, Left)

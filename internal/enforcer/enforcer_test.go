@@ -5,67 +5,262 @@ package enforcer
 
 import (
 	"errors"
+	"io/fs"
+	"slices"
 	"testing"
 
 	"coregui/internal/cpu"
 )
 
-type fakeSystem struct {
-	procs  map[int]cpu.Mask
-	all    cpu.Mask
-	limit  cpu.Mask // CPUs the OS really grants
-	setErr error
-	scans  int
+type fakeProc struct {
+	start    uint64
+	mask     cpu.Mask
+	openErr  error // for any access
+	writeErr error // for write access
+	setErr   error
 }
 
-func (f *fakeSystem) Find() (pids []int) {
+// fakeSystem is an OS in memory.
+type fakeSystem struct {
+	topo    cpu.Topology
+	topoErr error
+	findErr error
+	procs   map[int]*fakeProc
+
+	limit cpu.Mask  // CPUs the OS really grants (0 = all)
+	onSet func(int) // runs after each affinity change
+
+	scans, sets int
+	handles     int // open handles: must be 0 after every step
+}
+
+func newFake() *fakeSystem {
+	return &fakeSystem{topo: cpu.NewTopology(0xFFFF, []cpu.Mask{0x3, 0xC, 0x30, 0xC0, 0x300, 0xC00, 0x3000, 0xC000}), procs: map[int]*fakeProc{}}
+}
+
+func (f *fakeSystem) Topology() (cpu.Topology, error) { return f.topo, f.topoErr }
+
+func (f *fakeSystem) Find() (pids []int, err error) {
 	f.scans++
 	for pid := range f.procs {
 		pids = append(pids, pid)
 	}
-	return pids
-}
-func (f *fakeSystem) IsCS2(pid int) bool                 { _, ok := f.procs[pid]; return ok }
-func (f *fakeSystem) All() (cpu.Mask, error)             { return f.all, nil }
-func (f *fakeSystem) Affinity(pid int) (cpu.Mask, error) { return f.procs[pid], nil }
-func (f *fakeSystem) SetAffinity(pid int, m cpu.Mask) error {
-	if f.setErr == nil {
-		f.procs[pid] = m & f.limit
-	}
-	return f.setErr
+	slices.Sort(pids)
+	return pids, f.findErr
 }
 
-func TestCheck(t *testing.T) {
-	f := &fakeSystem{procs: map[int]cpu.Mask{}, all: 0xFFFF, limit: 0xFFFF}
-	e := New(f)
-	if s := e.Check(cpu.ExcludeCore0); s.State != Idle {
-		t.Fatalf("no CS2: %+v", s)
+func (f *fakeSystem) Open(pid int, write bool) (Process, error) {
+	p, ok := f.procs[pid]
+	switch {
+	case !ok:
+		return nil, ErrGone
+	case p.openErr != nil:
+		return nil, p.openErr
+	case write && p.writeErr != nil:
+		return nil, p.writeErr
 	}
-	f.procs[10] = 0xFFFF
-	if s := e.Check(cpu.ExcludeCore0); s.State != OK || s.Mask != 0xFFFE {
-		t.Fatalf("CS2 opened: %+v", s)
+	f.handles++
+	return &fakeHandle{f, p, pid, write}, nil
+}
+
+type fakeHandle struct {
+	sys   *fakeSystem
+	p     *fakeProc
+	pid   int
+	write bool
+}
+
+func (h *fakeHandle) Start() uint64               { return h.p.start }
+func (h *fakeHandle) Affinity() (cpu.Mask, error) { return h.p.mask, nil }
+func (h *fakeHandle) Close()                      { h.sys.handles-- }
+
+func (h *fakeHandle) SetAffinity(m cpu.Mask) error {
+	if !h.write {
+		return errors.New("handle without write access")
 	}
-	scans := f.scans
-	if s := e.Check(cpu.ExcludeCore01); s.State != OK || s.Mask != 0xFFFC || f.scans != scans {
-		t.Fatalf("option changed: %+v, %d extra scans", s, f.scans-scans)
+	h.sys.sets++
+	if h.p.setErr != nil {
+		return h.p.setErr
 	}
-	f.limit = 0xFF00
-	if s := e.Check(cpu.ExcludeCore0); s.State != Error || !errors.Is(s.Err, ErrRejected) {
-		t.Fatalf("rejected: %+v", s)
+	if h.p.mask = m; h.sys.limit != 0 {
+		h.p.mask &= h.sys.limit
 	}
-	f.setErr = errors.New("denied")
-	if s := e.Check(cpu.ExcludeCore0); s.State != Error || s.Err != f.setErr {
-		t.Fatalf("set failed: %+v", s)
+	if h.sys.onSet != nil {
+		h.sys.onSet(h.pid)
+	}
+	return nil
+}
+
+// step runs one step and checks what must hold after every one.
+func step(t *testing.T, e *Enforcer, f *fakeSystem, want State) Status {
+	t.Helper()
+	s := e.Step()
+	if s.State != want {
+		t.Fatalf("state %v (%v), want %v", s.State, s.Err, want)
+	}
+	if f.handles != 0 {
+		t.Fatalf("%d handles left open", f.handles)
+	}
+	return s
+}
+
+func TestOpenCloseReopen(t *testing.T) {
+	f := newFake()
+	e := New(f, cpu.Core0)
+	if s := step(t, e, f, Idle); s.Target != 0xFFFC || s.Excluded != 0b11 || len(s.PIDs) != 0 {
+		t.Errorf("idle must still tell the plan: %+v", s)
+	}
+	f.procs[10] = &fakeProc{start: 1, mask: 0xFFFF}
+	if s := step(t, e, f, Verified); s.Actual != 0xFFFC || !slices.Equal(s.PIDs, []int{10}) {
+		t.Errorf("%+v", s)
+	}
+	scans, sets := f.scans, f.sets
+	step(t, e, f, Verified)
+	if f.scans != scans || f.sets != sets {
+		t.Error("a steady state must neither scan nor set again")
 	}
 	delete(f.procs, 10)
-	if s := e.Check(cpu.ExcludeCore0); s.State != Idle {
-		t.Fatalf("CS2 closed: %+v", s)
+	step(t, e, f, Idle)
+	f.procs[11] = &fakeProc{start: 2, mask: 0xFFFF}
+	if s := step(t, e, f, Verified); f.procs[11].mask != 0xFFFC || !slices.Equal(s.PIDs, []int{11}) {
+		t.Errorf("%+v", s)
 	}
 }
 
-func TestNotEnoughCPUs(t *testing.T) {
-	e := New(&fakeSystem{procs: map[int]cpu.Mask{1: 0b11}, all: 0b11, limit: 0b11})
-	if s := e.Check(cpu.ExcludeCore01); s.State != Error || !errors.Is(s.Err, cpu.ErrNotEnough) {
+func TestTwoProcesses(t *testing.T) {
+	f := newFake()
+	f.procs[10] = &fakeProc{start: 1, mask: 0xFFFF}
+	f.procs[20] = &fakeProc{start: 2, mask: 0x00FF}
+	e := New(f, cpu.Core01)
+	if s := step(t, e, f, Verified); f.procs[10].mask != 0xFFF0 || f.procs[20].mask != 0xFFF0 || len(s.PIDs) != 2 {
 		t.Errorf("%+v", s)
+	}
+	f.procs[20].mask, f.procs[20].writeErr = 0xFFFF, fs.ErrPermission
+	step(t, e, f, NoPermission)
+	delete(f.procs, 20)
+	if s := step(t, e, f, Verified); !slices.Equal(s.PIDs, []int{10}) {
+		t.Errorf("%+v", s)
+	}
+}
+
+// B1: the PID of a closed CS2 may be given to another process. It must not be touched.
+func TestReusedPID(t *testing.T) {
+	f := newFake()
+	f.procs[10] = &fakeProc{start: 1, mask: 0xFFFF}
+	e := New(f, cpu.Core0)
+	step(t, e, f, Verified)
+
+	// Another CS2 with the same PID is a new process.
+	f.procs[10] = &fakeProc{start: 2, mask: 0xFFFF}
+	step(t, e, f, Verified)
+
+	// Reused between the check and the change: Open sees another creation time.
+	f.procs[10] = &fakeProc{start: 3, mask: 0xFFFF}
+	step(t, e, f, Verified)
+	other := &fakeProc{start: 4, mask: 0xFFFF}
+	e.SetMode(cpu.Core01)
+	e.OnApplying = func(Status) { f.procs[10] = other }
+	if s := step(t, e, f, Idle); other.mask != 0xFFFF {
+		t.Errorf("a process with a reused PID was changed: %+v", s)
+	}
+}
+
+func TestErrors(t *testing.T) {
+	boom := errors.New("boom")
+	cases := []struct {
+		name  string
+		setup func(*fakeSystem, *fakeProc)
+		want  State
+		err   error
+	}{
+		{"write denied", func(_ *fakeSystem, p *fakeProc) { p.writeErr = fs.ErrPermission }, NoPermission, fs.ErrPermission},
+		{"any access denied", func(_ *fakeSystem, p *fakeProc) { p.openErr = fs.ErrPermission }, NoPermission, fs.ErrPermission},
+		{"set fails", func(_ *fakeSystem, p *fakeProc) { p.setErr = boom }, Failed, boom},
+		{"process list fails", func(f *fakeSystem, _ *fakeProc) { f.findErr = boom }, Failed, boom},
+		{"rejected", func(f *fakeSystem, p *fakeProc) { f.limit = 0b1 }, Failed, ErrRejected},
+		{"one core", func(f *fakeSystem, _ *fakeProc) { f.topo = cpu.NewTopology(0b11, []cpu.Mask{0b11}) }, Failed, cpu.ErrNotEnough},
+		{"topology fails", func(f *fakeSystem, _ *fakeProc) { f.topo, f.topoErr = cpu.Topology{}, boom }, Failed, boom},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFake()
+			p := &fakeProc{start: 1, mask: 0xFFFF}
+			f.procs[10] = p
+			c.setup(f, p)
+			e := New(f, cpu.Core0)
+			for range 2 {
+				if s := step(t, e, f, c.want); !errors.Is(s.Err, c.err) {
+					t.Errorf("error %v, want %v", s.Err, c.err)
+				}
+			}
+			// Once the cause is gone, it recovers by itself.
+			good := newFake()
+			f.topo, f.topoErr, f.findErr, f.limit = good.topo, nil, nil, 0
+			f.procs = map[int]*fakeProc{11: {start: 5, mask: 0xFFFF}}
+			if c.err != cpu.ErrNotEnough {
+				step(t, e, f, Verified)
+			}
+		})
+	}
+}
+
+// A2: with more than 64 CPUs nothing is applied, and the state says why.
+func TestUnsupported(t *testing.T) {
+	f := newFake()
+	f.topo, f.topoErr = cpu.Topology{}, cpu.ErrTooMany
+	f.procs[10] = &fakeProc{start: 1, mask: 0}
+	e := New(f, cpu.Core0)
+	step(t, e, f, Unsupported)
+	if f.sets != 0 || f.scans != 0 {
+		t.Error("an unsupported machine must be left alone")
+	}
+}
+
+// A3: changing the option reports Applying with the new mode, never an old result.
+func TestChangeMode(t *testing.T) {
+	f := newFake()
+	f.procs[10] = &fakeProc{start: 1, mask: 0xFFFF}
+	e := New(f, cpu.Core0)
+	var seen []Status
+	e.OnApplying = func(s Status) { seen = append(seen, s) }
+	step(t, e, f, Verified)
+	e.SetMode(cpu.Core01)
+	s := step(t, e, f, Verified)
+	if s.Mode != cpu.Core01 || s.Actual != 0xFFF0 || s.Target != 0xFFF0 {
+		t.Errorf("%+v", s)
+	}
+	if len(seen) != 2 || seen[1].State != Applying || seen[1].Mode != cpu.Core01 || seen[1].Actual != 0 {
+		t.Errorf("%+v", seen)
+	}
+}
+
+// A failure that repeats must not blink between Applying and the failure.
+func TestApplyingIsReportedOnce(t *testing.T) {
+	f := newFake()
+	f.procs[10] = &fakeProc{start: 1, mask: 0xFFFF, writeErr: fs.ErrPermission}
+	e := New(f, cpu.Core0)
+	n := 0
+	e.OnApplying = func(Status) { n++ }
+	for range 5 {
+		step(t, e, f, NoPermission)
+	}
+	if n != 1 {
+		t.Errorf("Applying reported %d times", n)
+	}
+}
+
+func TestStatusEqual(t *testing.T) {
+	a := Status{State: Verified, PIDs: []int{1}, Actual: 2, Err: errors.New("x")}
+	b := a
+	b.PIDs, b.Err = []int{1}, errors.New("x")
+	if !a.Equal(b) {
+		t.Error("same content must be equal")
+	}
+	b.PIDs = []int{2}
+	if a.Equal(b) {
+		t.Error("different PIDs")
+	}
+	if b = a; b.Equal(Status{}) {
+		t.Error("different states")
 	}
 }
