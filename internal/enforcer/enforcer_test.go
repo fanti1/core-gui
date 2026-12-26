@@ -264,3 +264,57 @@ func TestStatusEqual(t *testing.T) {
 		t.Error("different states")
 	}
 }
+
+// D2: pausing and leaving give CS2 back exactly what it had.
+func TestPauseRestores(t *testing.T) {
+	f := newFake()
+	f.procs[10] = &fakeProc{start: 1, mask: 0x0FFF}
+	e := New(f, cpu.Core0)
+	step(t, e, f, Verified)
+	e.SetMode(cpu.Core01) // the original must survive a change of mode
+	step(t, e, f, Verified)
+	e.SetPaused(true)
+	step(t, e, f, Paused)
+	if got := f.procs[10].mask; got != 0x0FFF {
+		t.Fatalf("paused: %#x", got)
+	}
+	sets := f.sets
+	f.procs[11] = &fakeProc{start: 2, mask: 0xFFFF}
+	step(t, e, f, Paused)
+	if f.sets != sets {
+		t.Error("a paused enforcer must not change anything")
+	}
+	if e.Preview().State != Paused {
+		t.Error("Preview must say paused")
+	}
+	e.SetPaused(false)
+	step(t, e, f, Verified)
+	if f.procs[10].mask != 0xFFF0 || f.procs[11].mask != 0xFFF0 {
+		t.Errorf("resumed: %#x, %#x", f.procs[10].mask, f.procs[11].mask)
+	}
+	e.Restore()
+	if f.procs[10].mask != 0x0FFF || f.procs[11].mask != 0xFFFF {
+		t.Errorf("exit: %#x, %#x", f.procs[10].mask, f.procs[11].mask)
+	}
+}
+
+func TestRestoreOnlyItsOwnMask(t *testing.T) {
+	f := newFake()
+	f.procs[10] = &fakeProc{start: 1, mask: 0xFFFF}
+	f.procs[20] = &fakeProc{start: 2, mask: 0xFFFC} // already right: never changed by CoreGUI
+	f.procs[30] = &fakeProc{start: 3, mask: 0xFFFF}
+	f.procs[40] = &fakeProc{start: 4, mask: 0xFFFF}
+	e := New(f, cpu.Core0)
+	step(t, e, f, Verified)
+	f.procs[10].mask = 0x00F0                       // changed by hand since then
+	f.procs[30] = &fakeProc{start: 9, mask: 0xFFFC} // another process with the same PID
+	f.procs[40].writeErr = fs.ErrPermission         // cannot be restored
+	sets := f.sets
+	e.Restore()
+	if f.sets != sets || f.procs[10].mask != 0x00F0 || f.procs[20].mask != 0xFFFC || f.procs[30].mask != 0xFFFC {
+		t.Error("Restore changed a mask that was not CoreGUI's")
+	}
+	if f.handles != 0 {
+		t.Errorf("%d handles left open", f.handles)
+	}
+}

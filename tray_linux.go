@@ -36,6 +36,7 @@ type tray struct {
 	shown              color.RGBA
 	status, detail     *systray.MenuItem
 	notice             *systray.MenuItem
+	pause, retry       *systray.MenuItem
 	group              *systray.MenuItem
 	options            map[cpu.Mode]*systray.MenuItem
 	autostart, exit    *systray.MenuItem
@@ -78,6 +79,8 @@ func newTray(a *app.App) {
 	t.detail.Disable()
 	t.notice = systray.AddMenuItem("", "")
 	t.notice.Disable()
+	t.pause = systray.AddMenuItem("", "")
+	t.retry = systray.AddMenuItem("", "")
 	systray.AddSeparator()
 	t.group = systray.AddMenuItem("", "")
 	t.group.Disable()
@@ -100,6 +103,8 @@ func newTray(a *app.App) {
 	for m, item := range t.options {
 		onClick(item, func() { a.SetMode(m) })
 	}
+	onClick(t.pause, a.TogglePause)
+	onClick(t.retry, a.Retry)
 	onClick(t.autostart, a.ToggleAutostart)
 	onClick(t.langAuto, func() { a.SetLanguage(i18n.Auto) })
 	for i, item := range t.langItems {
@@ -124,7 +129,7 @@ func onClick(item *systray.MenuItem, f func()) {
 // iconColor maps a state to the color of the tray icon.
 func iconColor(st enforcer.State) color.RGBA {
 	switch st {
-	case enforcer.Idle, enforcer.Applying:
+	case enforcer.Idle, enforcer.Applying, enforcer.Paused:
 		return icon.Gray
 	case enforcer.Verified:
 		return icon.Green
@@ -150,6 +155,9 @@ func (t *tray) refresh() {
 	t.detail.SetTitle(detail)
 	setVisible(t.notice, s.Notice != nil)
 	t.notice.SetTitle("⚠ " + s.NoticeText())
+	t.pause.SetTitle(s.PauseLabel())
+	t.retry.SetTitle(T("retry"))
+	setVisible(t.retry, s.CanRetry())
 	t.group.SetTitle(T("remove_group"))
 	for _, item := range t.options {
 		item.Hide()

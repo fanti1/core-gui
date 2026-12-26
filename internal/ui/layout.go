@@ -21,6 +21,8 @@ const (
 	OptionCPU0
 	OptionCore0
 	OptionCore01
+	Pause
+	Retry
 	Autostart
 	CloseToTray
 	Language
@@ -61,6 +63,7 @@ var (
 	cPlanned   = canvas.Hex(0x1b2d24)
 	cRed       = canvas.Hex(0xff5c5c)
 	cRedDim    = canvas.Hex(0x41212a)
+	cAmber     = canvas.Hex(0xf5b83d)
 	cIdle      = canvas.Hex(0x6b7280)
 	cTrackOff  = canvas.Hex(0x3a404a)
 	cKnob      = canvas.Hex(0xf1f3f5)
@@ -78,7 +81,7 @@ const gridCols = 16
 
 func (s *State) statusCardHeight() float64 {
 	rows := (s.Status.Topology.All().Count() + gridCols - 1) / gridCols
-	return 82 + float64(rows)*26 + 24
+	return 82 + float64(rows)*26 + 24 + 44
 }
 
 func (s *State) noticeHeight() float64 {
@@ -122,6 +125,8 @@ func (s *Scene) main(st *State, hover ID) {
 	switch {
 	case st.Status.State == enforcer.Verified:
 		dot = cAccent
+	case st.Status.State == enforcer.Paused:
+		dot = cAmber
 	case bad:
 		dot = cRed
 	}
@@ -139,6 +144,8 @@ func (s *Scene) main(st *State, hover ID) {
 		cy := y + 80 + float64(k/gridCols)*26
 		fill, fg := cPlanned, cAccent // idle: planned use
 		switch {
+		case st.Status.State == enforcer.Paused:
+			fill, fg = cHover, cMuted
 		case st.Status.Excluded.Has(n):
 			fill, fg = cRedDim, cRed
 		case st.Status.State == enforcer.Verified && st.Status.Actual.Has(n):
@@ -149,11 +156,18 @@ func (s *Scene) main(st *State, hover ID) {
 		s.shape(x, cy, x+cw, cy+22, 4, fill)
 		s.text(strconv.Itoa(n), x, cy, cw, 22, FontCell, fg, Center)
 	}
-	ly := y + cardH - 26
+	ly := y + cardH - 26 - 44
 	s.shape(30, ly+5, 40, ly+15, 2, cAccent)
 	s.text(l.T("legend_used"), 46, ly, 140, 20, FontSmall, cMuted, Left)
 	s.shape(190, ly+5, 200, ly+15, 2, cRed)
 	s.text(l.T("legend_removed"), 206, ly, 140, 20, FontSmall, cMuted, Left)
+
+	if st.CanRetry() {
+		s.button(28, y+cardH-42, 158, 32, st.PauseLabel(), Pause, hover)
+		s.button(194, y+cardH-42, 158, 32, l.T("retry"), Retry, hover)
+	} else {
+		s.button(28, y+cardH-42, 324, 32, st.PauseLabel(), Pause, hover)
+	}
 
 	// Segmented control: what to remove. Each option says which CPUs it removes here.
 	y += cardH + 14
@@ -225,6 +239,16 @@ func (s *Scene) main(st *State, hover ID) {
 	s.text(l.T("about"), 18, y, 150, 18, FontBody, aboutColor, Left)
 	s.area(16, y-4, 120, 26, About)
 	s.text("v"+st.Version+" · "+Credit, 170, y, 194, 18, FontSmall, cMuted, Right)
+}
+
+func (s *Scene) button(x, y, w, h float64, label string, id, hover ID) {
+	fill := cSegBg
+	if hover == id {
+		fill = cHover
+	}
+	s.card(x, y, x+w, y+h, 8, cBorder, fill)
+	s.text(label, x+4, y, w-8, h, FontBody, cText, Center)
+	s.area(x, y, w, h, id)
 }
 
 // toggle draws a switch at the right edge of the options row starting at rowY.

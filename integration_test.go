@@ -111,6 +111,19 @@ func TestRealAffinity(t *testing.T) {
 		}
 	}
 
+	e.SetPaused(true)
+	if got := osAffinity(t, pid); got != all {
+		t.Errorf("paused: the system says %v, want %v", got, all)
+	}
+	e.SetPaused(false)
+	if s := e.Step(); s.State != enforcer.Verified {
+		t.Errorf("resumed: %+v", s)
+	}
+	e.Restore()
+	if got := osAffinity(t, pid); got != all {
+		t.Errorf("exit: the system says %v, want %v", got, all)
+	}
+
 	kill()
 	if s := e.Step(); s.State != enforcer.Idle {
 		t.Errorf("after CS2 closed: %+v", s)

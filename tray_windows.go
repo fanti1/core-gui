@@ -56,6 +56,7 @@ const (
 // Tray menu command IDs.
 const (
 	cmdOpen = 1 + iota
+	cmdPause
 	cmdAutostart
 	cmdCloseToTray
 	cmdExit
@@ -99,7 +100,7 @@ func (t *trayIcon) init() {
 // iconColor maps a state to the color of the tray icon.
 func iconColor(st enforcer.State) color.RGBA {
 	switch st {
-	case enforcer.Idle, enforcer.Applying:
+	case enforcer.Idle, enforcer.Applying, enforcer.Paused:
 		return icon.Gray
 	case enforcer.Verified:
 		return icon.Green
@@ -150,6 +151,7 @@ func (t *trayIcon) menu() {
 	add(mfSeparator, 0, "")
 	add(mfString|mfGrayed, 0, ui.Symbol(s.Status.State)+" "+title)
 	add(mfString|mfGrayed, 0, detail)
+	add(mfString, cmdPause, s.PauseLabel())
 	add(mfSeparator, 0, "")
 	add(mfString|mfGrayed, 0, T("remove_group"))
 	for _, o := range s.Status.Topology.Options() {
@@ -180,6 +182,8 @@ func (t *trayIcon) menu() {
 	case 0:
 	case cmdOpen:
 		t.win.show()
+	case cmdPause:
+		t.app.TogglePause()
 	case cmdAutostart:
 		t.win.click(ui.Autostart)
 	case cmdCloseToTray:

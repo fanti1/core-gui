@@ -81,6 +81,7 @@ func (a *App) Run(tick <-chan time.Time) {
 		a.setStatus(a.enf.Step())
 		select {
 		case <-a.quit:
+			a.enf.Restore() // leave CS2 as it was
 			return
 		case <-tick:
 		case f := <-a.cmds:
@@ -92,7 +93,7 @@ func (a *App) Run(tick <-chan time.Time) {
 	}
 }
 
-// Close stops Run and waits for it, but not forever.
+// Close stops Run, which gives CS2 its previous CPUs back, and waits for it, but not forever.
 func (a *App) Close(timeout time.Duration) {
 	close(a.quit)
 	select {
@@ -183,6 +184,15 @@ func (a *App) Refresh() {
 			a.state.Autostart = st
 			a.publish()
 		}
+	})
+}
+
+// TogglePause stops or resumes the changes. It is not saved: a pause ends with the app.
+func (a *App) TogglePause() {
+	a.do(func() {
+		a.enf.SetPaused(a.state.Status.State != enforcer.Paused)
+		a.state.Status = a.enf.Preview()
+		a.publish()
 	})
 }
 

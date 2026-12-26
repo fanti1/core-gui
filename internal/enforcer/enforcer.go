@@ -48,6 +48,7 @@ const (
 	Idle         State = iota // CS2 is not running
 	Applying                  // about to change the affinity
 	Verified                  // affinity applied and read back
+	Paused                    // the user asked to leave CS2 alone
 	NoPermission              // the OS denies access to CS2
 	Unsupported               // this machine cannot be described by a mask
 	Failed                    // could not apply or verify, see Err
@@ -88,6 +89,9 @@ type proc struct {
 	cur    cpu.Mask // affinity read by the current step
 	curErr error
 	tried  cpu.Mask // last target, to report Applying only once per change
+
+	applied  cpu.Mask // what CoreGUI set last (0 if it never changed this process)
+	original cpu.Mask // what the process had before that
 }
 
 // Enforcer is used by one goroutine at a time.
@@ -97,6 +101,7 @@ type Enforcer struct {
 
 	sys     System
 	mode    cpu.Mode
+	paused  bool
 	topo    cpu.Topology
 	topoErr error
 	// procs caches the processes found by the last full scan. While they are still
@@ -116,11 +121,44 @@ func (e *Enforcer) Topology() cpu.Topology { return e.topo }
 // SetMode changes what to remove. The next Step applies it.
 func (e *Enforcer) SetMode(m cpu.Mode) { e.mode = m }
 
+// SetPaused stops or resumes the changes. Pausing gives CS2 its previous CPUs back.
+func (e *Enforcer) SetPaused(on bool) {
+	if on {
+		e.Restore()
+	}
+	e.paused = on
+}
+
+// Restore undoes what CoreGUI did: each process gets the affinity it had before, but
+// only if it still has the one CoreGUI set. Anything else is somebody's newer choice.
+func (e *Enforcer) Restore() {
+	for _, p := range e.procs {
+		e.restore(p)
+	}
+	e.procs = nil
+}
+
+func (e *Enforcer) restore(p *proc) {
+	if p.applied == 0 || p.applied == p.original {
+		return
+	}
+	h, err := e.open(p, true)
+	if err != nil {
+		return // closed, so there is nothing to restore
+	}
+	defer h.Close()
+	if cur, err := h.Affinity(); err == nil && cur == p.applied {
+		_ = h.SetAffinity(p.original)
+	}
+}
+
 // Preview describes the current mode before the next Step has checked anything.
 func (e *Enforcer) Preview() Status {
 	switch {
 	case e.topoErr != nil:
 		return e.status(failure(e.topoErr), e.topoErr)
+	case e.paused:
+		return e.status(Paused, nil)
 	case len(e.procs) > 0:
 		return e.status(Applying, nil)
 	}
@@ -155,6 +193,9 @@ func (e *Enforcer) Step() Status {
 	}
 	if e.topoErr != nil {
 		return e.status(failure(e.topoErr), e.topoErr)
+	}
+	if e.paused {
+		return e.status(Paused, nil)
 	}
 	if err := e.track(); err != nil {
 		return e.status(Failed, err)
@@ -265,10 +306,20 @@ func (e *Enforcer) enforce(p *proc, want cpu.Mask) (cpu.Mask, error) {
 		return p.cur, err
 	}
 	defer h.Close()
-	if err := h.SetAffinity(want); err != nil {
+	before, err := h.Affinity()
+	if err != nil {
 		return p.cur, err
 	}
+	if err := h.SetAffinity(want); err != nil {
+		return before, err
+	}
 	cur, err := h.Affinity()
+	if err == nil {
+		if p.applied == 0 {
+			p.original = before
+		}
+		p.applied = cur
+	}
 	if err == nil && cur != want {
 		err = ErrRejected
 	}

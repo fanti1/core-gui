@@ -279,3 +279,22 @@ func TestPolling(t *testing.T) {
 	f.Close(5 * time.Second)
 	f.SetMode(cpu.CPU0) // must not block after Close
 }
+
+// D2
+func TestPauseAndExitRestore(t *testing.T) {
+	sys := &fakePlatform{open: true, mask: 0x7F}
+	f := start(t, sys, "")
+	f.sync()
+	f.TogglePause()
+	if s := f.sync(); s.Status.State != enforcer.Paused || sys.mask != 0x7F {
+		t.Fatalf("paused: %+v, mask %#x", s.Status, sys.mask)
+	}
+	f.TogglePause()
+	if s := f.sync(); s.Status.State != enforcer.Verified || sys.mask != 0xFC {
+		t.Fatalf("resumed: %+v, mask %#x", s.Status, sys.mask)
+	}
+	f.Close(5 * time.Second)
+	if sys.mask != 0x7F {
+		t.Errorf("exit left %#x", sys.mask)
+	}
+}

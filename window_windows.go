@@ -403,6 +403,10 @@ func (w *settingsWindow) click(id ui.ID) {
 	switch id {
 	case ui.OptionCPU0, ui.OptionCore0, ui.OptionCore01:
 		w.app.SetMode(ui.OptionIDs[id])
+	case ui.Pause:
+		w.app.TogglePause()
+	case ui.Retry:
+		w.app.Retry()
 	case ui.Autostart:
 		if w.app.State().Autostart == autostart.Disabled {
 			// Only the user can turn it on again, in the system's own page.

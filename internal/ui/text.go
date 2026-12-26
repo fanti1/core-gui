@@ -50,6 +50,8 @@ func (s *State) StatusLines() (title, detail string) {
 		return l.T("applying"), l.Tf("applying_text", st.Target)
 	case enforcer.Verified:
 		return l.Tf("verified", s.ModeName(st.Mode)), l.Tf("verified_text", st.Actual, joinInts(st.PIDs))
+	case enforcer.Paused:
+		return l.T("paused"), l.T("paused_text")
 	case enforcer.NoPermission:
 		return l.T("denied"), l.T("denied_text")
 	case enforcer.Unsupported:
@@ -70,6 +72,8 @@ func Symbol(s enforcer.State) string {
 		return "…"
 	case enforcer.Verified:
 		return "✔"
+	case enforcer.Paused:
+		return "‖"
 	}
 	return "✖"
 }
@@ -115,6 +119,19 @@ func (s *State) OptionDetail(o cpu.Option) string {
 // same CPUs are the same option.
 func (s *State) Selected(o cpu.Option) bool {
 	return o.Excluded == s.Status.Topology.Excluded(s.Settings.Mode)
+}
+
+// PauseLabel names the button that pauses or resumes.
+func (s *State) PauseLabel() string {
+	if s.Status.State == enforcer.Paused {
+		return s.Lang.T("resume")
+	}
+	return s.Lang.T("pause")
+}
+
+// CanRetry reports whether checking again right now makes sense to offer.
+func (s *State) CanRetry() bool {
+	return s.Status.State == enforcer.NoPermission || s.Status.State == enforcer.Failed
 }
 
 // AutostartHint explains an autostart entry that does not work ("" if all is well).
