@@ -11,6 +11,7 @@ import (
 	"image/color"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -40,6 +41,7 @@ type tray struct {
 	group              *systray.MenuItem
 	options            map[cpu.Mode]*systray.MenuItem
 	autostart, exit    *systray.MenuItem
+	log, diagnostics   *systray.MenuItem
 	langMenu, langAuto *systray.MenuItem
 	langItems          []*systray.MenuItem // one per language
 }
@@ -104,6 +106,8 @@ func newTray(a *app.App) {
 		t.langItems = append(t.langItems, t.langMenu.AddSubMenuItemCheckbox(l.Name, "", false))
 	}
 	systray.AddSeparator()
+	t.log = systray.AddMenuItemCheckbox("", "", false)
+	t.diagnostics = systray.AddMenuItem("", "")
 	t.exit = systray.AddMenuItem("", "")
 
 	trayUI.Store(t)
@@ -119,12 +123,30 @@ func newTray(a *app.App) {
 	for i, item := range t.langItems {
 		onClick(item, func() { a.SetLanguage(i18n.All[i].Code) })
 	}
+	onClick(t.log, a.ToggleLog)
+	onClick(t.diagnostics, func() { saveDiagnostics(a) })
 	onClick(t.exit, systray.Quit)
 	go func() { // what other programs changed since the last time
 		for range systray.TrayOpenedCh {
 			a.Refresh()
 		}
 	}()
+}
+
+// saveDiagnostics writes a file, because a tray without a window has no clipboard.
+func saveDiagnostics(a *app.App) {
+	dir, err := os.UserCacheDir()
+	file := filepath.Join(dir, "coregui", "diagnostics.txt")
+	if err == nil {
+		err = os.MkdirAll(filepath.Dir(file), 0o755)
+	}
+	if err == nil {
+		err = os.WriteFile(file, []byte(a.State().Diagnostics(osInfo())), 0o600)
+	}
+	a.Report("copy_failed", err)
+	if err == nil {
+		notify(a.State().Lang.Tf("diag_saved", file))
+	}
 }
 
 func onClick(item *systray.MenuItem, f func()) {
@@ -165,6 +187,7 @@ func (t *tray) refresh() {
 	setVisible(t.notice, s.Notice != nil)
 	t.notice.SetTitle("⚠ " + s.NoticeText())
 	t.pause.SetTitle(s.PauseLabel())
+	setVisible(t.pause, s.Status.State != enforcer.Unsupported)
 	t.retry.SetTitle(T("retry"))
 	setVisible(t.retry, s.CanRetry())
 	t.group.SetTitle(T("remove_group"))
@@ -194,6 +217,9 @@ func (t *tray) refresh() {
 	for i, item := range t.langItems {
 		setChecked(item, s.Settings.Lang == i18n.All[i].Code)
 	}
+	t.log.SetTitle(T("keep_log"))
+	setChecked(t.log, s.Settings.Log)
+	t.diagnostics.SetTitle(T("save_diag"))
 	t.exit.SetTitle(T("exit"))
 }
 

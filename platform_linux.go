@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -267,4 +268,18 @@ func (system) Languages() []string {
 		}
 	}
 	return langs
+}
+
+// osInfo describes the system for the diagnostics: distribution, kernel and desktop.
+func osInfo() string {
+	name := "Linux"
+	b, _ := os.ReadFile("/etc/os-release")
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, "PRETTY_NAME="); ok {
+			name = strings.Trim(v, `"`)
+		}
+	}
+	var u unix.Utsname
+	_ = unix.Uname(&u)
+	return fmt.Sprintf("%s, kernel %s %s, desktop %q", name, unix.ByteSliceToString(u.Release[:]), runtime.GOARCH, os.Getenv("XDG_CURRENT_DESKTOP"))
 }

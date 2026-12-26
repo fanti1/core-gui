@@ -3,8 +3,9 @@
 
 package main
 
-// Native Win32 window with a custom-drawn dark UI (no GUI framework, no child
-// controls). Shapes are drawn anti-aliased in Go into a DIB section (internal/canvas),
+// Native Win32 window with a custom-drawn dark UI (no GUI framework). The controls
+// behind it, for the keyboard and for screen readers, are in controls_windows.go.
+// Shapes are drawn anti-aliased in Go into a DIB section (internal/canvas),
 // text is drawn on top with GDI (ClearType), and the result is blitted in one go.
 //
 // Everything runs on the thread that called runUI; other goroutines only PostMessage.
@@ -14,7 +15,6 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 	"unsafe"
 
@@ -56,6 +56,25 @@ var (
 	pDestroyWindow            = user32.NewProc("DestroyWindow")
 	pMonitorFromWindow        = user32.NewProc("MonitorFromWindow")
 	pGetMonitorInfoW          = user32.NewProc("GetMonitorInfoW")
+	pGetFocus                 = user32.NewProc("GetFocus")
+	pSetFocus                 = user32.NewProc("SetFocus")
+	pGetKeyState              = user32.NewProc("GetKeyState")
+	pEnableWindow             = user32.NewProc("EnableWindow")
+	pValidateRect             = user32.NewProc("ValidateRect")
+	pMapWindowPoints          = user32.NewProc("MapWindowPoints")
+	pCallWindowProcW          = user32.NewProc("CallWindowProcW")
+	pSetWindowLongPtrW        = user32.NewProc("SetWindowLongPtrW")
+	pGetSysColor              = user32.NewProc("GetSysColor")
+	pOpenClipboard            = user32.NewProc("OpenClipboard")
+	pCloseClipboard           = user32.NewProc("CloseClipboard")
+	pEmptyClipboard           = user32.NewProc("EmptyClipboard")
+	pSetClipboardData         = user32.NewProc("SetClipboardData")
+	pGlobalAlloc              = kernel32.NewProc("GlobalAlloc")
+	pGlobalFree               = kernel32.NewProc("GlobalFree")
+	pGlobalLock               = kernel32.NewProc("GlobalLock")
+	pGlobalUnlock             = kernel32.NewProc("GlobalUnlock")
+	pRtlMoveMemory            = kernel32.NewProc("RtlMoveMemory")
+	pPeekMessageW             = user32.NewProc("PeekMessageW")
 	pIsIconic                 = user32.NewProc("IsIconic")
 	pDestroyIcon              = user32.NewProc("DestroyIcon")
 	pDeleteDC                 = gdi32.NewProc("DeleteDC")
@@ -92,19 +111,23 @@ const (
 
 	windowStyle = 0x00C00000 | 0x00080000 | 0x00020000 // WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 
-	wmPaint         = 0x000F
-	wmClose         = 0x0010
-	wmEraseBkgnd    = 0x0014
-	wmSetCursor     = 0x0020
-	wmSetIcon       = 0x0080
-	wmMouseMove     = 0x0200
-	wmLButtonDown   = 0x0201
-	wmMouseLeave    = 0x02A3
-	wmDisplayChange = 0x007E
-	wmDpiChanged    = 0x02E0
-	wmTimer         = 0x0113
-	wmShow          = 0x8000 + 1 // WM_APP + 1
-	wmRefresh       = 0x8000 + 2
+	wmPaint          = 0x000F
+	wmClose          = 0x0010
+	wmEraseBkgnd     = 0x0014
+	wmSetCursor      = 0x0020
+	wmSetIcon        = 0x0080
+	wmMouseMove      = 0x0200
+	wmLButtonDown    = 0x0201
+	wmMouseLeave     = 0x02A3
+	wmDisplayChange  = 0x007E
+	wmCommand        = 0x0111
+	wmSysColorChange = 0x0015
+	wmSettingChange  = 0x001A
+	wmThemeChanged   = 0x031A
+	wmDpiChanged     = 0x02E0
+	wmTimer          = 0x0113
+	wmShow           = 0x8000 + 1 // WM_APP + 1
+	wmRefresh        = 0x8000 + 2
 
 	dtCenter   = 0x1
 	dtRight    = 0x2
@@ -166,9 +189,15 @@ type settingsWindow struct {
 	memDC, dib, oldBmp uintptr
 	cv                 canvas.Canvas
 	scene              *ui.Scene
+	theme              ui.Theme
+	controls           nativeControls
 	hover, pressed     ui.ID
-	tracking           bool
+	focus              ui.ID   // control with the keyboard focus
+	showFocus          bool    // only after a key was used, like Windows does
+	tracked            uintptr // window asked to report when the mouse leaves
 	page               ui.Page
+	copied             bool
+	lastNotice         *ui.Notice
 }
 
 var winHwnd atomic.Uintptr // read by other goroutines to PostMessage
@@ -200,7 +229,6 @@ func colorRef(c canvas.Color) uintptr { return uintptr(c.R) | uintptr(c.G)<<8 | 
 // thread until the user exits. show=false starts in the tray (used by autostart).
 func runUI(a *app.App, show bool) error {
 	runtime.LockOSThread()
-	enableDarkMenus()
 	w := &settingsWindow{app: a}
 	w.tray = trayIcon{app: a, win: w}
 	if err := w.create(); err != nil {
@@ -223,6 +251,9 @@ func runUI(a *app.App, show bool) error {
 			return nil
 		case -1:
 			return err
+		}
+		if m.message == wmKeyDown && w.key(m.wParam) {
+			continue
 		}
 		call(pTranslateMessage, uintptr(unsafe.Pointer(&m)))
 		call(pDispatchMessageW, uintptr(unsafe.Pointer(&m)))
@@ -255,22 +286,6 @@ func messageBox(text string, flags uintptr) {
 	call(pMessageBoxW, 0, uintptr(str(text)), uintptr(str(ui.AppName)), flags)
 }
 
-// enableDarkMenus makes popup menus (tray, language) dark. It uses uxtheme's
-// SetPreferredAppMode / FlushMenuThemes (ordinals 135/136, Windows 10 1903+);
-// on older systems it silently does nothing.
-func enableDarkMenus() {
-	h, err := windows.LoadLibraryEx("uxtheme.dll", 0, windows.LOAD_LIBRARY_SEARCH_SYSTEM32)
-	if err != nil {
-		return
-	}
-	if p, err := windows.GetProcAddressByOrdinal(h, 135); err == nil {
-		syscall.SyscallN(p, 2) // ForceDark
-	}
-	if p, err := windows.GetProcAddressByOrdinal(h, 136); err == nil {
-		syscall.SyscallN(p)
-	}
-}
-
 func (w *settingsWindow) px(v float64) int32 { return int32(v*float64(w.dpi)/96 + 0.5) }
 
 func (w *settingsWindow) font(sizePx float64, weight int) uintptr {
@@ -286,7 +301,7 @@ func (w *settingsWindow) create() error {
 		wndProc:    windows.NewCallback(w.wndProc),
 		instance:   w.inst,
 		cursor:     call(pLoadCursorW, 0, 32512 /*IDC_ARROW*/),
-		background: call(pCreateSolidBrush, colorRef(ui.Background)),
+		background: call(pCreateSolidBrush, colorRef(ui.Dark.Bg)),
 		className:  (*uint16)(class),
 	}
 	wc.size = uint32(unsafe.Sizeof(wc))
@@ -311,13 +326,11 @@ func (w *settingsWindow) create() error {
 		return err
 	}
 	w.hwnd = hwnd
+	w.controls.init(w)
 	w.setDPI(windowDPI(hwnd, w.dpi)) // the monitor may differ from the system DPI
 	w.fit()
 
-	dark := int32(1) // dark title bar: attribute 20 on Windows 11 / 10 20H1+, 19 on older 10
-	if call(pDwmSetWindowAttribute, w.hwnd, 20, uintptr(unsafe.Pointer(&dark)), 4) != 0 {
-		call(pDwmSetWindowAttribute, w.hwnd, 19, uintptr(unsafe.Pointer(&dark)), 4)
-	}
+	w.applyTheme()
 	winHwnd.Store(w.hwnd)
 	return nil
 }
@@ -399,8 +412,16 @@ func (w *settingsWindow) fit() {
 	}
 }
 
-// refresh follows a new snapshot: the height changes when a notice comes or goes.
+// refresh follows a new snapshot: the height changes when a notice comes or goes. With
+// the window hidden, a new notice goes to the tray instead.
 func (w *settingsWindow) refresh() {
+	st := w.app.State()
+	if st.Notice != w.lastNotice {
+		w.lastNotice = st.Notice
+		if st.Notice != nil && call(pIsWindowVisible, w.hwnd) == 0 {
+			w.tray.balloon(st.NoticeText(), 2 /*NIIF_WARNING*/)
+		}
+	}
 	w.fit()
 	w.invalidate()
 	w.tray.update()
@@ -450,6 +471,16 @@ func (w *settingsWindow) freeBuffer() {
 	w.memDC, w.dib, w.oldBmp, w.cv = 0, 0, 0, canvas.Canvas{}
 }
 
+// layout computes the scene for the current state and gives it to the native controls.
+func (w *settingsWindow) layout() {
+	v := ui.View{Page: w.page, Hover: w.hover, Copied: w.copied, DPI: w.dpi, Theme: &w.theme}
+	if w.showFocus {
+		v.Focus = w.focus
+	}
+	w.scene = ui.Layout(w.app.State(), v)
+	w.controls.sync(w.scene)
+}
+
 func (w *settingsWindow) paint() {
 	var ps paintStruct
 	hdc := call(pBeginPaint, w.hwnd, uintptr(unsafe.Pointer(&ps)))
@@ -461,9 +492,15 @@ func (w *settingsWindow) paint() {
 	if width <= 0 || height <= 0 || !w.ensureBuffer(hdc, width, height) {
 		return // the class background stays; the next repaint tries again
 	}
-	call(pGdiFlush) // GDI must be done with the buffer before Go writes to it
 
-	w.scene = ui.Layout(w.app.State(), w.page, w.hover, w.dpi)
+	w.layout()
+	w.render()
+	call(pBitBlt, hdc, 0, 0, uintptr(width), uintptr(height), w.memDC, 0, 0, 0x00CC0020 /*SRCCOPY*/)
+}
+
+// render draws the scene into the buffer.
+func (w *settingsWindow) render() {
+	call(pGdiFlush) // GDI must be done with the buffer before Go writes to it
 	w.scene.Draw(&w.cv)
 
 	// GDI pass: icon and text on top of the shapes.
@@ -476,7 +513,6 @@ func (w *settingsWindow) paint() {
 		r := gdiRect(t.Rect)
 		call(pDrawTextW, w.memDC, uintptr(str(t.S)), ^uintptr(0), uintptr(unsafe.Pointer(&r)), drawFlags[t.Align])
 	}
-	call(pBitBlt, hdc, 0, 0, uintptr(width), uintptr(height), w.memDC, 0, 0, 0x00CC0020 /*SRCCOPY*/)
 }
 
 var drawFlags = map[ui.Align]uintptr{ui.Left: dtLine, ui.Center: dtLine | dtCenter, ui.Right: dtLine | dtRight, ui.Wrap: dtWordWrap | dtNoPrefix}
@@ -514,14 +550,29 @@ func (w *settingsWindow) click(id ui.ID) {
 		w.app.ToggleCloseToTray()
 	case ui.Language:
 		w.languageMenu()
+	case ui.KeepLog:
+		w.app.ToggleLog()
+	case ui.CopyDiagnostics:
+		err := copyText(w.hwnd, strings.ReplaceAll(w.app.State().Diagnostics(osInfo()), "\n", "\r\n"))
+		w.copied = err == nil
+		if err != nil || w.app.State().Notice != nil {
+			w.app.Report("copy_failed", err)
+		}
 	case ui.About:
-		w.page, w.hover = ui.AboutPage, ui.None
+		w.open(ui.AboutPage, ui.Back)
 	case ui.Back:
-		w.page, w.hover = ui.Main, ui.None
+		w.open(ui.Main, ui.About)
 	case ui.Link:
 		call(pShellExecuteW, w.hwnd, uintptr(str("open")), uintptr(str(creditURL)), 0, 0, 1)
 	}
 	w.invalidate()
+}
+
+// open changes the page and puts the focus where it makes sense there.
+func (w *settingsWindow) open(p ui.Page, focus ui.ID) {
+	w.page, w.hover, w.copied = p, ui.None, false
+	w.layout()
+	w.controls.focus(focus)
 }
 
 // languageMenu pops up the language list under the language row.
@@ -542,7 +593,7 @@ func (w *settingsWindow) languageMenu() {
 	for i, l := range i18n.All {
 		call(pAppendMenuW, m, check(cur == l.Code), uintptr(base+1+i), uintptr(str(l.Name)))
 	}
-	for _, h := range w.scene.Areas {
+	for _, h := range w.scene.Controls {
 		if h.ID != ui.Language {
 			continue
 		}
@@ -558,8 +609,45 @@ func (w *settingsWindow) languageMenu() {
 	}
 }
 
+// mouse handles the mouse for the window and for the native controls on it. hwnd is the
+// one under the mouse; x and y are always relative to the window.
+func (w *settingsWindow) mouse(hwnd, msg uintptr, x, y int) uintptr {
+	hover := w.hover
+	switch msg {
+	case wmMouseMove:
+		if w.tracked != hwnd { // ask for wmMouseLeave to clear the hover state
+			tme := struct {
+				size, flags uint32
+				hwnd        uintptr
+				hover       uint32
+			}{24, 2 /*TME_LEAVE*/, hwnd, 0}
+			call(pTrackMouseEvent, uintptr(unsafe.Pointer(&tme)))
+			w.tracked = hwnd
+		}
+		hover = w.areaAt(x, y)
+	case wmMouseLeave:
+		if w.tracked == hwnd { // else it moved between the window and a control on it
+			w.tracked, hover = 0, ui.None
+		}
+	case wmLButtonDown:
+		w.pressed = w.areaAt(x, y)
+		w.showFocus = false
+		w.controls.focus(w.pressed)
+		w.invalidate()
+	case wmLButtonUp:
+		if id := w.areaAt(x, y); id != ui.None && id == w.pressed {
+			w.click(id)
+		}
+		w.pressed = ui.None
+	}
+	if hover != w.hover {
+		w.hover = hover
+		w.invalidate()
+	}
+	return 0
+}
+
 func (w *settingsWindow) wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
-	x, y := int32(int16(lParam)), int32(int16(lParam>>16))
 	switch msg {
 	case wmPaint:
 		w.paint()
@@ -570,40 +658,27 @@ func (w *settingsWindow) wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			return 1 // everything is painted in wmPaint (no flicker)
 		}
 
-	case wmMouseMove:
-		if !w.tracking { // ask for wmMouseLeave to clear the hover state
-			tme := struct {
-				size, flags uint32
-				hwnd        uintptr
-				hover       uint32
-			}{24, 2 /*TME_LEAVE*/, hwnd, 0}
-			call(pTrackMouseEvent, uintptr(unsafe.Pointer(&tme)))
-			w.tracking = true
+	case wmMouseMove, wmMouseLeave, wmLButtonDown, wmLButtonUp:
+		return w.mouse(hwnd, msg, int(int16(lParam)), int(int16(lParam>>16)))
+
+	case wmSetFocus: // the window was activated: the focus belongs to a control
+		if w.scene == nil {
+			w.layout()
 		}
-		if id := w.areaAt(int(x), int(y)); id != w.hover {
-			w.hover = id
-			w.invalidate()
+		if w.focus == ui.None || w.scene.Control(w.focus) == nil {
+			w.focus = w.scene.Tab(ui.None, 1)
 		}
+		w.controls.focus(w.focus)
 		return 0
 
-	case wmMouseLeave:
-		w.tracking = false
-		if w.hover != ui.None {
-			w.hover = ui.None
-			w.invalidate()
+	case wmCommand: // a native control was pressed by other means than bmClick
+		if c := w.controls.byHwnd[lParam]; c != nil && wParam>>16 == 0 /*BN_CLICKED*/ {
+			w.click(c.id)
+			return 0
 		}
-		return 0
 
-	case wmLButtonDown:
-		w.pressed = w.areaAt(int(x), int(y))
-		return 0
-
-	case wmLButtonUp:
-		if id := w.areaAt(int(x), int(y)); id != ui.None && id == w.pressed {
-			w.click(id)
-		}
-		w.pressed = ui.None
-		return 0
+	case wmSysColorChange, wmSettingChange, wmThemeChanged:
+		w.applyTheme()
 
 	case wmSetCursor:
 		if lParam&0xFFFF == 1 /*HTCLIENT*/ && w.hover != ui.None {
@@ -619,7 +694,12 @@ func (w *settingsWindow) wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			call(pShowWindow, hwnd, 6 /*SW_MINIMIZE*/)
 		default:
 			call(pShowWindow, hwnd, 0) // SW_HIDE: keep running in the tray
-			w.page = ui.Main
+			w.page, w.copied = ui.Main, false
+			w.showFocus = false
+			if !w.app.State().Settings.TrayHint {
+				w.app.TrayHintShown()
+				w.tray.balloon(w.app.State().Lang.T("still_running"), 1 /*NIIF_INFO*/)
+			}
 		}
 		return 0
 

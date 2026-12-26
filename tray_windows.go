@@ -46,6 +46,7 @@ const (
 	nifMsg    = 0x1
 	nifIcon   = 0x2
 	nifTip    = 0x4
+	nifInfo   = 0x10
 
 	mfString    = 0x0000
 	mfGrayed    = 0x0001
@@ -61,6 +62,7 @@ const (
 	cmdPause
 	cmdAutostart
 	cmdCloseToTray
+	cmdRetry
 	cmdExit
 	cmdMode // + cpu.Mode
 )
@@ -137,12 +139,17 @@ func (t *trayIcon) data(flags uint32) *notifyIconData {
 	s := t.app.State()
 	d := &notifyIconData{hwnd: t.win.hwnd, id: 1, flags: flags, callback: wmTray, icon: t.icons[iconColor(s.Status.State)]}
 	d.size = uint32(unsafe.Sizeof(*d))
-	tip, _ := windows.UTF16FromString(s.Tooltip())
-	if len(tip) > len(d.tip) {
-		tip = append(tip[:len(d.tip)-1], 0)
-	}
-	copy(d.tip[:], tip)
+	setText(d.tip[:], s.Tooltip())
 	return d
+}
+
+// setText copies a text into a fixed-size field, cutting it if it does not fit.
+func setText(dst []uint16, s string) {
+	u, _ := windows.UTF16FromString(s)
+	if len(u) > len(dst) {
+		u = append(u[:len(dst)-1], 0)
+	}
+	copy(dst, u)
 }
 
 const (
@@ -183,6 +190,15 @@ func (t *trayIcon) update() {
 	}
 }
 
+// balloon shows a notification next to the tray icon. kind is a NIIF_ value.
+func (t *trayIcon) balloon(text string, kind uint32) {
+	d := t.data(nifInfo)
+	setText(d.info[:], text)
+	setText(d.infoTitle[:], ui.AppName)
+	d.infoFlags = kind
+	t.notify(nimModify, d)
+}
+
 func (t *trayIcon) remove() {
 	t.notify(nimDelete, t.data(0))
 }
@@ -206,7 +222,12 @@ func (t *trayIcon) menu() {
 	add(mfSeparator, 0, "")
 	add(mfString|mfGrayed, 0, ui.Symbol(s.Status.State)+" "+title)
 	add(mfString|mfGrayed, 0, detail)
-	add(mfString, cmdPause, s.PauseLabel())
+	if s.Status.State != enforcer.Unsupported {
+		add(mfString, cmdPause, s.PauseLabel())
+	}
+	if s.CanRetry() {
+		add(mfString, cmdRetry, T("retry"))
+	}
 	add(mfSeparator, 0, "")
 	add(mfString|mfGrayed, 0, T("remove_group"))
 	for _, o := range s.Status.Topology.Options() {
@@ -239,6 +260,8 @@ func (t *trayIcon) menu() {
 		t.win.show()
 	case cmdPause:
 		t.app.TogglePause()
+	case cmdRetry:
+		t.app.Retry()
 	case cmdAutostart:
 		t.win.click(ui.Autostart)
 	case cmdCloseToTray:
