@@ -43,6 +43,56 @@ jobs:
       - name: Coverage
         run: go tool cover -func=coverage.out
 
+      # The packages with the logic, without system calls, keep at least 85%.
+      - name: Coverage of the logic
+        run: |
+          go test -cover ./internal/... | tee coverage.txt
+          awk '/^ok/ { for (i = 1; i < NF; i++) if ($i == "coverage:" && $(i+1) + 0 < 85) { print "too low: " $0; bad = 1 } } END { exit bad }' coverage.txt
+
+      - name: Generated files are up to date
+        run: |
+          go generate ./...
+          git diff --exit-code
+
+  static:
+    runs-on: ubuntu-latest
+    env:
+      STATICCHECK: v0.8.2
+      GOVULNCHECK: v1.11.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Tools
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@$STATICCHECK
+          go install golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK
+
+      - name: staticcheck
+        run: |
+          GOOS=linux staticcheck ./...
+          GOOS=windows staticcheck ./...
+
+      - name: govulncheck
+        run: |
+          GOOS=linux govulncheck ./...
+          GOOS=windows govulncheck ./...
+
+      - name: Modules
+        run: |
+          go mod verify
+          go mod tidy -diff
+
+      - name: Fuzz the parsers
+        run: |
+          go test -run '^$' -fuzz FuzzParseList -fuzztime 20s ./internal/cpu
+          go test -run '^$' -fuzz FuzzParse -fuzztime 20s ./internal/config
+
   build:
     runs-on: ubuntu-latest
     steps:
